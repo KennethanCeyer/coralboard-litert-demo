@@ -184,6 +184,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: block;
   }
 
+  .landmark-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
   .video-tag {
     position: absolute;
     top: 12px;
@@ -768,6 +776,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="video-frame">
         <img id="stream" src="/stream.mjpg" alt="OV5647 Live Feed">
+        <svg id="landmark-svg" class="landmark-svg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg>
       </div>
 
       <div class="control-bar">
@@ -779,6 +788,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button id="btn-gesture" class="active" onclick="ctrl({model:'gesture'})">Gesture</button>
           <button id="btn-mobilenet" onclick="ctrl({model:'mobilenet'})">MobileNetV2</button>
         </div>
+        <button id="btn-landmarks" class="active" onclick="toggleLandmarks()">Landmarks</button>
         <button class="subtle" onclick="ctrl({recalibrate_bg:true})">Recalibrate BG</button>
       </div>
 
@@ -964,6 +974,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let chartMode = 'both';
 let llmInputMode = 'stream';
+let showLandmarks = true;
 let lastSeries = [];
 let hoverIdx = -1;
 let pollTimer = null;
@@ -972,6 +983,55 @@ let pollInFlight = false;
 let wasOffline = false;
 let failStreak = 0;
 let streamRetryTimer = null;
+
+function toggleLandmarks() {
+  showLandmarks = !showLandmarks;
+  const btn = document.getElementById('btn-landmarks');
+  if (btn) btn.className = showLandmarks ? 'active' : 'subtle';
+  if (!showLandmarks) {
+    const svg = document.getElementById('landmark-svg');
+    if (svg) svg.innerHTML = '';
+  }
+}
+
+function renderLandmarks(lm, detected) {
+  const svg = document.getElementById('landmark-svg');
+  if (!svg) return;
+  if (!showLandmarks || !lm || !lm.palm) {
+    svg.innerHTML = '';
+    return;
+  }
+  const W = 640, H = 480;
+  const px = lm.palm[0] * W, py = lm.palm[1] * H;
+  const parts = [];
+
+  if (lm.contour && lm.contour.length >= 3) {
+    const pts = lm.contour.map(([x, y]) => `${(x * W).toFixed(1)},${(y * H).toFixed(1)}`).join(' ');
+    parts.push(`<polygon points="${pts}" fill="rgba(26,115,232,0.12)" stroke="rgba(26,115,232,0.72)" stroke-width="2" stroke-linejoin="round"/>`);
+  }
+
+  // Skeleton rays from palm center -> fingertip / knuckle points
+  for (const [tx, ty] of (lm.tips || [])) {
+    const x = tx * W, y = ty * H;
+    parts.push(`<line x1="${px.toFixed(1)}" y1="${py.toFixed(1)}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#1a73e8" stroke-width="2.5" stroke-linecap="round" opacity="0.9"/>`);
+  }
+
+  // Inter-finger valley landmarks
+  for (const [vx, vy] of (lm.valleys || [])) {
+    const x = vx * W, y = vy * H;
+    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.5" fill="#669df6" stroke="#ffffff" stroke-width="1.8"/>`);
+  }
+
+  // Fingertip / outer keypoint landmarks
+  for (const [tx, ty] of (lm.tips || [])) {
+    const x = tx * W, y = ty * H;
+    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#1a73e8" stroke="#ffffff" stroke-width="2"/>`);
+  }
+
+  // Palm anchor center
+  parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="7" fill="${detected ? '#1557b0' : '#5f6368'}" stroke="#ffffff" stroke-width="2.2"/>`);
+  svg.innerHTML = parts.join('');
+}
 
 function reloadStream() {
   const img = document.getElementById('stream');
@@ -1298,6 +1358,7 @@ async function poll() {
     document.getElementById('pred-conf').textContent = (s.prediction.confidence * 100).toFixed(1) + '%';
     document.getElementById('gate-info').textContent =
       `${s.prediction.detected ? 'Detected' : 'Idle'} · skin ${((s.prediction.skin_ratio || 0) * 100).toFixed(1)}% · fg ${((s.prediction.fg_ratio || 0) * 100).toFixed(1)}% · valleys ${s.prediction.valleys || 0}`;
+    renderLandmarks(s.model === 'gesture' ? s.prediction.landmarks : null, !!s.prediction.detected);
 
     document.getElementById('probs').innerHTML = (s.prediction.top_k || []).slice(0, 4).map(([k, v]) => `
       <div class="prob-row">

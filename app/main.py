@@ -201,13 +201,7 @@ class CoralboardDemoApp:
         if self.voice.is_owning_led():
             return
         if res.model_key == "gesture":
-            # Require genuine localized foreground+skin hand presence so idle/waiting NEVER triggers false beeps
-            valid_hand = (
-                res.detected
-                and (res.label in GESTURE_LED_MAP)
-                and (res.skin_ratio >= 0.055)
-                and (0.06 <= res.fg_ratio <= 0.72)
-            )
+            valid_hand = res.detected and (res.label in GESTURE_LED_MAP)
             cur = res.label if valid_hand else "_unknown_"
             if cur == self._cand_gesture:
                 self._cand_streak += 1
@@ -215,8 +209,8 @@ class CoralboardDemoApp:
                 self._cand_gesture = cur
                 self._cand_streak = 1
 
-            # Require 12 consecutive stable frames (~350ms); only beep if gesture_beep is explicitly enabled
-            if cur != "_unknown_" and self._cand_streak >= 12:
+            # Require 6 consecutive stable frames (~180ms) for snappy LED; buzzer stays silent unless enabled
+            if cur != "_unknown_" and self._cand_streak >= 6:
                 self.led.set_color(GESTURE_LED_MAP[cur])
                 now = time.monotonic()
                 if (
@@ -306,6 +300,7 @@ class CoralboardDemoApp:
                 "valleys": res.valleys,
                 "solidity": res.solidity,
                 "top_k": res.top_k,
+                "landmarks": res.landmarks,
             }
             lat = {
                 "capture_ms": round(res.capture_ms, 2),
