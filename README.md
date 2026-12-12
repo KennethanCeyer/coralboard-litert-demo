@@ -55,9 +55,9 @@ If you are new to embedded AI or have never seen a **Coralboard** before, here i
 | Try This on the Board | What Runs On-Device | Physical & Dashboard Response |
 | :--- | :--- | :--- |
 | Show **Rock / Paper / Scissors** above the camera | `rps_int8_npu.vmfb` on **Torq NPU** (`~1.4 ms`) + inscribed-palm hand landmarks | **Red** (Rock), **Green** (Paper), **Blue** (Scissors) + live SVG hand keypoints *(optional buzzer)* |
-| Say **"Hey Coral"** → *"이 더하기 삼은 몇이야?"* (*"What is 2 plus 3?"*) | `kws2025` → `Silero VAD` → `SenseVoice-Small` → Math Parser / **Gemma 3 270M** | Computes `2 + 3 = 5` → **Yellow LED** pulses and **buzzer beeps 5 times** |
-| Say **"Hey Coral"** → *"딸기 우유랑 딸기 케이크가 좋아"* → *"방금 딸기 몇 번 말했어?"* | `SenseVoice-Small` → Deterministic Word-Count Router | Counts exact occurrences (`2`) → **Magenta LED** + **2 buzzer beeps** |
-| Say **"Hey Coral"** → *"오늘 기분 정말 좋다!"* (*"I feel great today!"*) | `SenseVoice-Small` → **Gemma 3 270M** (`llama.cpp` + GBNF grammar) | Classifies sentiment in `~1.0 s` → **Green** (Positive), **Red** (Negative), or **Blue** (Neutral) |
+| Say **"Hey Coral"** → *"What is 2 plus 3?"* | `kws2025` → `Silero VAD` → `SenseVoice-Small` → Math Parser / **Gemma 3 270M** | Computes `2 + 3 = 5` → **Yellow LED** pulses and **buzzer beeps 5 times** |
+| Say **"Hey Coral"** → *"I like strawberry milk and strawberry cake"* → *"How many times did I say strawberry?"* | `SenseVoice-Small` → Deterministic Word-Count Router | Counts exact occurrences (`2`) → **Magenta LED** + **2 buzzer beeps** |
+| Say **"Hey Coral"** → *"I feel really great today!"* | `SenseVoice-Small` → **Gemma 3 270M** (`llama.cpp` + GBNF grammar) | Classifies sentiment in `~1.0 s` → **Green** (Positive), **Red** (Negative), or **Blue** (Neutral) |
 | Press the **User Button** on the board | `gpio-keys` (`/dev/input/event0`) | **Short press**: toggle Torq NPU ↔ Cortex-A55 CPU live; **Long press**: mute/unmute buzzer |
 
 ---
@@ -180,7 +180,7 @@ The Coralboard SL2619 enumerates over USB-C as a **composite USB gadget** provid
 
 - **Continuous wake-word listening:** [app/voice_pipeline.py](./app/voice_pipeline.py) streams stereo `16 kHz` PDM audio from `arecord` with hardware DC-offset filtering (`amixer -c 0 cset numid=4 1`). The `kws2025` detector stays active even during the 5-second `RESULT_HOLD` window, so you can immediately say **"Hey Coral"** again without waiting.
 - **Clean EPD & Korean STT:** Once triggered, the board plays a 2-beep chime, switches the LED to **White**, waits for speech completion with [Silero VAD](https://github.com/snakers4/silero-vad), applies distortion-free linear peak normalization, and transcribes with [SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) INT8 via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
-- **Deterministic fast-path + Gemma 3 270M GBNF routing:** [app/llm_router.py](./app/llm_router.py) handles Korean/English arithmetic (including compound Korean numbers like *십육*, decimals, powers like *2의 3제곱*, and square roots like *루트 16*) and word-counting deterministically first, falling back to [Gemma 3 270M IT QAT](https://huggingface.co/google/gemma-3-270m-it) (`Q4_0` via [llama.cpp](https://github.com/ggml-org/llama.cpp) on `127.0.0.1:8091`) with strict **GBNF grammar constraints** so the model outputs a single valid token in `~1.0 s`:
+- **Deterministic fast-path + Gemma 3 270M GBNF routing:** [app/llm_router.py](./app/llm_router.py) handles English and Korean spoken arithmetic (including compound numbers, decimals, exponents such as `2^3`, and square roots such as `sqrt(16)`) and word-counting deterministically first, falling back to [Gemma 3 270M IT QAT](https://huggingface.co/google/gemma-3-270m-it) (`Q4_0` via [llama.cpp](https://github.com/ggml-org/llama.cpp) on `127.0.0.1:8091`) with strict **GBNF grammar constraints** so the model outputs a single valid token in `~1.0 s`:
 
 ```text
 # GBNF Grammar Constraints (app/llm_router.py)
@@ -323,7 +323,7 @@ curl -s http://127.0.0.1:8090/api/status | python3 -m json.tool
 # Test the Edge LLM + LED + Buzzer pipeline directly without speaking
 curl -s -X POST http://127.0.0.1:8090/api/control \
   -H "Content-Type: application/json" \
-  -d '{"test_utterance": "이 더하기 삼은 몇이야?"}'
+  -d '{"test_utterance": "What is 2 plus 3?"}'
 
 # Switch live between Torq NPU and Cortex-A55 CPU (or gesture / mobilenet)
 curl -s -X POST http://127.0.0.1:8090/api/control \
