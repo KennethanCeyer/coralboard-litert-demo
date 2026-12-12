@@ -1,14 +1,15 @@
 [Unit]
 Description=Coralboard SL2619 LiteRT + Torq NPU + Gemma 3 270M Multimodal Demo
-After=multi-user.target sound.target local-fs.target
+After=multi-user.target sound.target local-fs.target ncm-gadget-setup.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=/home/root/coral_demo/app
-ExecStartPre=/bin/sleep 2
+ExecStartPre=/bin/sh -c 'rm -f /home/root/coral_demo/demo.log && sleep 2'
 ExecStart=/home/root/coral_demo/app/start_demo.sh
-Restart=on-failure
-RestartSec=4
+Restart=always
+RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=5
 StandardOutput=file:/home/root/coral_demo/demo.log

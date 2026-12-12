@@ -26,10 +26,10 @@ BUDGET_MS = 33.33  # 30 fps real-time target (DevFest Incheon 2026 Slide 13)
 
 GESTURE_CLASSES = ("rock", "paper", "scissor", "_unknown_")
 GESTURE_DISPLAY = {
-    "rock": "ROCK (Fist)",
-    "paper": "PAPER (Palm)",
-    "scissor": "SCISSORS (Victory)",
-    "_unknown_": "IDLE / No Hand",
+    "rock": "Rock",
+    "paper": "Paper",
+    "scissor": "Scissors",
+    "_unknown_": "Waiting for hand",
 }
 
 MODEL_SPECS = {
@@ -317,30 +317,46 @@ class TorqVisionEngine:
         t_pre0 = time.perf_counter()
         # Native NV12 Y & UV planes at crisp 120x120 resolution for shadow-free indoor skin mask (<0.3 ms!)
         y_sub = nv12[y1:y2:4, x1:x2:4]
+        y_sub_f = y_sub.astype(np.float32)
         uv_plane = nv12[height:, :].reshape(height // 2, width // 2, 2)
         uv_sub = uv_plane[y1 // 2 : y2 // 2 : 2, x1 // 2 : x2 // 2 : 2]
         cb_sub = uv_sub[:, :, 0]
         cr_sub = uv_sub[:, :, 1]
-        skin_mask = (y_sub >= 30) & (cr_sub >= 131) & (cr_sub <= 178) & (cb_sub >= 75) & (cb_sub <= 128)
-        skin_ratio = float(skin_mask.mean())
+        skin_mask = (y_sub >= 35) & (cr_sub >= 133) & (cr_sub <= 176) & (cb_sub >= 77) & (cb_sub <= 126)
 
         # Adaptive 84x84 grayscale background diff for foreground motion/object presence
         gray_roi = nv12[y1:y2, x1:x2]
         small_gray = cv2.resize(gray_roi, (84, 84), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if self._bg_gray is None or self._bg_warmup_frames < 8:
+        if self._bg_gray is None or self._bg_warmup_frames < 25:
             if self._bg_gray is None:
                 self._bg_gray = small_gray.copy()
             else:
-                self._bg_gray = 0.7 * self._bg_gray + 0.3 * small_gray
+                self._bg_gray = 0.75 * self._bg_gray + 0.25 * small_gray
             self._bg_warmup_frames += 1
             fg_ratio = 0.0
+            fg_skin_ratio = 0.0
+            fg_skin_mask = np.zeros_like(skin_mask, dtype=bool)
         else:
-            fg_ratio = float((np.abs(small_gray - self._bg_gray) > 18.0).mean())
+            bg_120 = cv2.resize(self._bg_gray, (120, 120), interpolation=cv2.INTER_LINEAR)
+            # Illumination-invariant diff: removes global AE / brightness step changes!
+            y_zero = y_sub_f - float(y_sub_f.mean())
+            bg_zero = bg_120 - float(bg_120.mean())
+            fg_mask_120 = np.abs(y_zero - bg_zero) > 20.0
+            fg_ratio = float(fg_mask_120.mean())
+            fg_skin_mask = skin_mask & fg_mask_120
+            fg_skin_ratio = float(fg_skin_mask.mean())
 
-        hand_present = (skin_ratio >= 0.04) or (fg_ratio >= 0.14)
-        if not hand_present and fg_ratio < 0.08 and self._bg_gray is not None:
-            # Slowly track ambient room brightness drift while idle
-            self._bg_gray = 0.99 * self._bg_gray + 0.01 * small_gray
+        skin_ratio = fg_skin_ratio
+        # Global scene change (>72% of frame) or lighting jump is NOT a hand -> quickly re-anchor background
+        if fg_ratio > 0.72 and self._bg_gray is not None:
+            self._bg_gray = 0.5 * self._bg_gray + 0.5 * small_gray
+            hand_present = False
+        else:
+            # Require BOTH localized foreground (6%..72%) AND skin color (eliminates static wood ceilings & AE shifts)
+            hand_present = (fg_skin_ratio >= 0.055) and (0.06 <= fg_ratio <= 0.72)
+            if not hand_present and self._bg_gray is not None:
+                alpha = 0.06 if fg_skin_ratio < 0.02 else 0.015
+                self._bg_gray = (1.0 - alpha) * self._bg_gray + alpha * small_gray
 
         if model_key == "gesture":
             # Samplewise mean & std normalization matching SiliconLabs MLTK training pipeline
@@ -375,7 +391,7 @@ class TorqVisionEngine:
                 self._gesture_prob_window.clear()
                 label = "_unknown_"
                 conf = 0.0
-                display_label = "IDLE / Waiting for Hand"
+                display_label = "Waiting for hand"
                 top_k = [
                     ("_unknown_", 1.0),
                     ("rock", 0.0),
@@ -384,7 +400,7 @@ class TorqVisionEngine:
                 ]
             else:
                 geo_probs, valleys, solidity = self._analyze_hand_geometry(
-                    gray_roi, self._bg_gray, skin_mask, skin_ratio
+                    gray_roi, self._bg_gray, fg_skin_mask, fg_skin_ratio
                 )
                 # Fuse Torq NPU LiteRT CNN output (20%) + shadow-free 120x120 skin silhouette geometry (80%)
                 if geo_probs[3] > 0.5:
@@ -399,7 +415,7 @@ class TorqVisionEngine:
                 avg_probs = np.mean(np.stack(self._gesture_prob_window, axis=0), axis=0)
                 top_idx = int(np.argmax(avg_probs))
                 top_conf = float(avg_probs[top_idx])
-                if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.50:
+                if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.62:
                     label = GESTURE_CLASSES[top_idx]
                     conf = top_conf
                     detected = True
@@ -434,7 +450,7 @@ class TorqVisionEngine:
                 label = "_unknown_"
                 conf = top_conf
                 detected = False
-                display_label = f"IDLE / Low Conf ({top_name} {conf * 100:.0f}%)"
+                display_label = "Waiting"
         t_post1 = time.perf_counter()
         post_ms = (t_post1 - t_post0) * 1000.0
 

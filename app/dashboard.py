@@ -767,7 +767,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="video-frame">
         <img id="stream" src="/stream.mjpg" alt="OV5647 Live Feed">
-        <span class="video-tag" id="video-tag">Torq NPU · -- ms</span>
       </div>
 
       <div class="control-bar">
@@ -1260,8 +1259,6 @@ async function poll() {
 
     // Camera & Prediction
     document.getElementById('cam-fps').textContent = `CAM ${s.camera_fps.toFixed(1)} fps · NV12`;
-    document.getElementById('video-tag').textContent =
-      `${isNpu ? 'Torq NPU' : 'A55 CPU'} · ${s.latency.inference_ms.toFixed(2)} ms`;
     document.getElementById('pred-label').textContent = s.prediction.display_label;
     document.getElementById('pred-conf').textContent = (s.prediction.confidence * 100).toFixed(1) + '%';
     document.getElementById('gate-info').textContent =

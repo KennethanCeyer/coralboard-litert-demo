@@ -66,6 +66,8 @@ class CoralboardDemoApp:
         self._last_gesture = "_unknown_"
         self._cand_gesture = "_unknown_"
         self._cand_streak = 0
+        self._boot_ts = time.monotonic()
+        self._last_gesture_beep_ts = 0.0
         self._last_budget_over = False
 
         # Rolling 1-second time-series buckets (last 90s) for range chart telemetry
@@ -108,9 +110,23 @@ class CoralboardDemoApp:
             time.sleep(0.10)
         self.led.set_npu_indicator(self.engine.backend == "npu")
 
-        print("[INIT] Starting OV5647 MIPI CSI-2 camera (640x480 NV12 @ 60fps)...", flush=True)
-        self.camera = OV5647Camera(device="/dev/video0", width=640, height=480, fps=60)
-        self.camera.start()
+        print("[INIT] Starting OV5647 MIPI CSI-2 camera (640x480 NV12)...", flush=True)
+        self.camera = OV5647Camera(
+            device="/dev/video0",
+            width=640,
+            height=480,
+            fps=60,
+            on_restart=self._on_camera_restart,
+        )
+        for attempt in range(1, 6):
+            try:
+                self.camera.start()
+                break
+            except Exception as e:
+                print(f"[CAM] Start attempt {attempt}/5 failed: {e}", flush=True)
+                if attempt == 5:
+                    raise
+                time.sleep(1.5)
 
         assets_dir = "/home/root/coral_demo/assets"
         if not os.path.isdir(assets_dir):
@@ -172,76 +188,64 @@ class CoralboardDemoApp:
             self.buzzer.play("toggle", force_unmuted=True)
         print(f"[BUTTON] Long press -> buzzer muted={muted}", flush=True)
 
+    def _on_camera_restart(self) -> None:
+        self._cand_gesture = "_unknown_"
+        self._cand_streak = 0
+        self._last_gesture = "_unknown_"
+        self.engine.recalibrate_background()
+
     def _apply_hat_feedback(self, res: InferenceResult) -> None:
         self.led.set_npu_indicator(res.backend == "npu")
         # Voice pipeline owns the HAT RGB LED during Wake -> EPD Listening -> Transcribing -> 5s Result Hold
         if self.voice.is_owning_led():
             return
         if res.model_key == "gesture":
-            cur = res.label if (res.detected and res.label in GESTURE_LED_MAP) else "_unknown_"
+            # Require genuine localized foreground+skin hand presence so idle/waiting NEVER triggers false beeps
+            valid_hand = (
+                res.detected
+                and (res.label in GESTURE_LED_MAP)
+                and (res.skin_ratio >= 0.055)
+                and (0.06 <= res.fg_ratio <= 0.72)
+            )
+            cur = res.label if valid_hand else "_unknown_"
             if cur == self._cand_gesture:
                 self._cand_streak += 1
             else:
                 self._cand_gesture = cur
                 self._cand_streak = 1
 
-            # Require 6 consecutive frames (~90ms) before switching LED/buzzer to eliminate flicker
-            if cur != "_unknown_" and self._cand_streak >= 6:
+            # Require 12 consecutive stable frames (~350ms), 6s post-boot grace, and 4.0s cooldown before beeping
+            if cur != "_unknown_" and self._cand_streak >= 12:
                 self.led.set_color(GESTURE_LED_MAP[cur])
-                if cur != self._last_gesture:
+                now = time.monotonic()
+                if (
+                    cur != self._last_gesture
+                    and (now - self._boot_ts) >= 6.0
+                    and (now - self._last_gesture_beep_ts) >= 4.0
+                ):
                     self.buzzer.play(cur)
+                    self._last_gesture_beep_ts = now
                 self._last_gesture = cur
             elif cur == "_unknown_" and self._cand_streak >= 4:
-                # Idle / no hand detected: keep HAT RGB LED completely OFF
                 self.led.set_color("off")
                 self._last_gesture = "_unknown_"
             self._last_budget_over = False
         else:
             if not res.detected:
-                # Unrecognized scene: keep HAT RGB LED OFF
                 self.led.set_color("off")
                 self._last_budget_over = False
             else:
-                # Recognized object: Green = 33.3ms budget PASS, Red = budget EXCEEDED (+ single alert beep)
                 self.led.set_color("green" if res.within_budget else "red")
-                budget_over = not res.within_budget
-                if budget_over and not self._last_budget_over:
-                    self.buzzer.play("budget_over")
-                self._last_budget_over = budget_over
+                self._last_budget_over = not res.within_budget
 
     def render_annotated_jpeg(self) -> Optional[bytes]:
         with self._frame_lock:
             nv12 = self._latest_nv12
-            res = self._latest_result
         if nv12 is None:
             return None
 
         bgr = self.camera.nv12_to_bgr(nv12)
-        if res is not None:
-            x1, y1, x2, y2 = res.roi_box
-            # Google Blue (#1A73E8 -> BGR 232,115,26) when within 33.3ms budget, Google Red when exceeded
-            box_color = (232, 115, 26) if res.within_budget else (37, 48, 217)
-            cv2.rectangle(bgr, (x1, y1), (x2, y2), box_color, 2)
-
-            # Minimal bottom-left pill caption directly on frame
-            be_tag = "TORQ NPU" if res.backend == "npu" else "A55 CPU"
-            caption = f"{res.display_label}  ·  {be_tag}  {res.inference_ms:.1f}ms"
-            (tw, th), _ = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-            overlay = bgr.copy()
-            cv2.rectangle(overlay, (10, bgr.shape[0] - 36), (26 + tw, bgr.shape[0] - 10), (24, 28, 36), -1)
-            cv2.addWeighted(overlay, 0.72, bgr, 0.28, 0, bgr)
-            cv2.putText(
-                bgr,
-                caption,
-                (18, bgr.shape[0] - 18),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-
-        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         return enc.tobytes() if ok else None
 
     def _record_timeseries(self, res: InferenceResult, loop_fps: float) -> None:
