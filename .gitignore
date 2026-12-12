@@ -1,0 +1,39 @@
+# Python caches and virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Large toolchains, cross-compile sysroots, model binaries, and wheels
+models/
+torq-v1.5.1/
+llama-arm64/
+noble-sysroot/
+wheels/
+*.vmfb
+*.tflite
+*.onnx
+*.gguf
+*.npy
+*.whl
+*.tar.gz
+*.tar.bz2
+
+# Runtime logs and temporary verification captures
+*.log
+*.jsonl
+webcam_verify/
+
+# Local presentation deck assets and generator scripts
+*.pptx
+*.mp4
+backup_original_deck.pptx
+build_slides.py
+gen_agy_video.py
+/agy_terminal_demo.gif
+/agy_terminal_poster.png
+
+# Keep curated README media under assets/
+!assets/
+!assets/coralboard.png
+!assets/agy_terminal_demo.gif

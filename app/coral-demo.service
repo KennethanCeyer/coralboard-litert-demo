@@ -1,0 +1,18 @@
+[Unit]
+Description=Coralboard SL2619 LiteRT + Torq NPU + Gemma 3 270M Multimodal Demo
+After=multi-user.target sound.target local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/root/coral_demo/app
+ExecStartPre=/bin/sleep 2
+ExecStart=/home/root/coral_demo/app/start_demo.sh
+Restart=on-failure
+RestartSec=4
+KillSignal=SIGTERM
+TimeoutStopSec=5
+StandardOutput=file:/home/root/coral_demo/demo.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
