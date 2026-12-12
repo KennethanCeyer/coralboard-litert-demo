@@ -17,7 +17,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1270,18 +1270,30 @@ function drawRangeChart(series) {
     paintRange('inf_min', 'inf_avg', 'inf_max', 'rgba(26, 115, 232, 0.24)', '#1a73e8', 2.2);
   }
 
-  // Live endpoint dot
+  // Live endpoint dot + crisp live value tag
   const last = series[series.length - 1];
   const lx = xOf(series.length - 1);
-  const ly = yOf(chartMode === 'tot' ? last.tot_avg : last.inf_avg);
+  const liveVal = chartMode === 'tot' ? last.tot_avg : last.inf_avg;
+  const ly = yOf(liveVal);
   ctx.beginPath();
   ctx.arc(lx, ly, 4, 0, Math.PI * 2);
   ctx.fillStyle = '#1a73e8';
   ctx.fill();
   ctx.beginPath();
-  ctx.arc(lx, ly, 7.5, 0, Math.PI * 2);
+  ctx.arc(lx, ly, 8, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(26, 115, 232, 0.18)';
   ctx.fill();
+
+  // Live range summary at top-right of chart canvas
+  ctx.fillStyle = '#5f6368';
+  ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillText(
+    `Inf ${last.inf_min.toFixed(1)}–${last.inf_max.toFixed(1)} ms · Tot ${last.tot_avg.toFixed(1)} ms · ${last.fps.toFixed(0)} fps`,
+    W - padR,
+    2
+  );
 
   // Hover crosshair
   if (hoverIdx >= 0 && hoverIdx < series.length) {
