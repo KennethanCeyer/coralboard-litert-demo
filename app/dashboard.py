@@ -995,10 +995,11 @@ function toggleLandmarks() {
   }
 }
 
-function renderLandmarks(lm, detected) {
+function renderLandmarks(lm, detected, label, conf) {
   const svg = document.getElementById('landmark-svg');
   if (!svg) return;
-  if (!showLandmarks || !lm || !lm.palm) {
+  // Only render clean keypoints on genuine detected hands (no jagged range-fill polygons or idle noise!)
+  if (!showLandmarks || !detected || !lm || !lm.palm || (conf || 0) < 0.55) {
     svg.innerHTML = '';
     return;
   }
@@ -1006,37 +1007,31 @@ function renderLandmarks(lm, detected) {
   const px = lm.palm[0] * W, py = lm.palm[1] * H;
   const parts = [];
 
-  if (lm.contour && lm.contour.length >= 3) {
-    const pts = lm.contour.map(([x, y]) => `${(x * W).toFixed(1)},${(y * H).toFixed(1)}`).join(' ');
-    parts.push(`<polygon points="${pts}" fill="rgba(26,115,232,0.10)" stroke="rgba(26,115,232,0.72)" stroke-width="2" stroke-linejoin="round"/>`);
-  }
+  // Select clean fingertip points consistent with the detected gesture (Rock = compact palm only)
+  const rawTips = lm.tips || [];
+  const tips = label === 'rock' ? [] : (label === 'scissor' ? rawTips.slice(0, 2) : rawTips.slice(0, 5));
+  const valleys = label === 'rock' ? [] : (lm.valleys || []).slice(0, Math.max(0, tips.length - 1));
 
-  // Inscribed palm reference circle (shows exact finger-extension threshold)
-  if (lm.palm_r && lm.palm_r > 0.01) {
-    const pr = lm.palm_r * W;
-    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${pr.toFixed(1)}" fill="none" stroke="rgba(26,115,232,0.38)" stroke-width="1.5" stroke-dasharray="4 4"/>`);
-  }
-
-  // Skeleton rays from palm center -> fingertip / knuckle points
-  for (const [tx, ty] of (lm.tips || [])) {
+  // Delicate Google Blue skeleton rays from palm center -> fingertip keypoints
+  for (const [tx, ty] of tips) {
     const x = tx * W, y = ty * H;
-    parts.push(`<line x1="${px.toFixed(1)}" y1="${py.toFixed(1)}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#1a73e8" stroke-width="2.5" stroke-linecap="round" opacity="0.9"/>`);
+    parts.push(`<line x1="${px.toFixed(1)}" y1="${py.toFixed(1)}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#1a73e8" stroke-width="2.2" stroke-linecap="round" opacity="0.88"/>`);
   }
 
-  // Inter-finger valley landmarks
-  for (const [vx, vy] of (lm.valleys || [])) {
+  // Inter-finger valley micro-dots
+  for (const [vx, vy] of valleys) {
     const x = vx * W, y = vy * H;
-    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.5" fill="#669df6" stroke="#ffffff" stroke-width="1.8"/>`);
+    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="#669df6" stroke="#ffffff" stroke-width="1.6"/>`);
   }
 
-  // Fingertip / outer keypoint landmarks
-  for (const [tx, ty] of (lm.tips || [])) {
+  // Fingertip keypoint dots
+  for (const [tx, ty] of tips) {
     const x = tx * W, y = ty * H;
     parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#1a73e8" stroke="#ffffff" stroke-width="2"/>`);
   }
 
-  // Palm anchor center
-  parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="7" fill="${detected ? '#1557b0' : '#5f6368'}" stroke="#ffffff" stroke-width="2.2"/>`);
+  // Palm anchor center dot
+  parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="7" fill="#1557b0" stroke="#ffffff" stroke-width="2.2"/>`);
   svg.innerHTML = parts.join('');
 }
 
@@ -1380,7 +1375,7 @@ async function poll() {
     const fCnt = lm && lm.fingers != null ? `${lm.fingers} fingers` : `valleys ${s.prediction.valleys || 0}`;
     document.getElementById('gate-info').textContent =
       `${s.prediction.detected ? 'Detected' : 'Idle'} · ${fCnt} · fg ${((s.prediction.fg_ratio || 0) * 100).toFixed(1)}% · solidity ${(s.prediction.solidity || 0).toFixed(2)}`;
-    renderLandmarks(lm, !!s.prediction.detected);
+    renderLandmarks(lm, !!s.prediction.detected, s.prediction.label, s.prediction.confidence);
 
     document.getElementById('probs').innerHTML = (s.prediction.top_k || []).slice(0, 4).map(([k, v]) => `
       <div class="prob-row">

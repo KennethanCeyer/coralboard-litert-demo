@@ -147,6 +147,13 @@ class TorqVisionEngine:
             self._static_bg_frames = 0
             self._gesture_prob_window.clear()
 
+    def soft_reanchor_background(self) -> None:
+        """Briefly re-blend background after camera AE changes so exposure shifts never false-trigger."""
+        with self._lock:
+            self._bg_warmup_frames = 34
+            self._static_bg_frames = 0
+            self._gesture_prob_window.clear()
+
     def _preload_all(self) -> None:
         device_map = {"npu": "torq", "cpu": "local-task"}
         dummy_inputs = {
@@ -547,7 +554,7 @@ class TorqVisionEngine:
                     avg_probs = np.mean(np.stack(self._gesture_prob_window, axis=0), axis=0)
                     top_idx = int(np.argmax(avg_probs))
                     top_conf = float(avg_probs[top_idx])
-                    if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.48:
+                    if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.55:
                         label = GESTURE_CLASSES[top_idx]
                         conf = top_conf
                         detected = True

@@ -119,6 +119,7 @@ class CoralboardDemoApp:
             height=480,
             fps=60,
             on_restart=self._on_camera_restart,
+            on_ae_change=self.engine.soft_reanchor_background,
         )
         for attempt in range(1, 6):
             try:

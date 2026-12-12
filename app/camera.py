@@ -48,12 +48,14 @@ class OV5647Camera:
         height: int = 480,
         fps: int = 60,
         on_restart: Optional[Callable[[], None]] = None,
+        on_ae_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.device = device
         self.width = width
         self.height = height
         self.fps = fps
         self._on_restart = on_restart
+        self._on_ae_change = on_ae_change
 
         self._lock = threading.Lock()
         self._new_frame_evt = threading.Event()
@@ -146,6 +148,8 @@ class OV5647Camera:
         def _worker() -> None:
             try:
                 self._apply_sensor_exposure(init_blanking=False)
+                if self._on_ae_change is not None:
+                    self._on_ae_change()
             finally:
                 self._ae_busy = False
 
