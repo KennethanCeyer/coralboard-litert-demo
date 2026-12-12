@@ -31,6 +31,14 @@ Watch the Coralboard SL2619 running hand-gesture recognition on the Torq NPU alo
   <sub>Click to watch on YouTube Shorts: <a href="https://youtube.com/shorts/r1NrjeQpde0">https://youtube.com/shorts/r1NrjeQpde0</a></sub>
 </p>
 
+### Live Web Dashboard (`http://127.0.0.1:8090`)
+
+Every Coralboard serves a zero-dependency, offline web dashboard directly from [app/dashboard.py](./app/dashboard.py) with live OV5647 video + vector hand landmarks, a 90-second min–max latency range chart, live NPU vs. CPU switching, real-time **Gemma 3 270M** token streaming (`TTFT`, `tok/s`, and token chips), Sensor HAT RGB LED/buzzer controls, and automatic reconnection over USB-C via [`./connect_dashboard.sh`](./connect_dashboard.sh):
+
+<p align="center">
+  <img width="840" src="./assets/dashboard_demo.png" alt="Coralboard SL2619 Live Web Dashboard showing OV5647 feed, range chart, Gemma 3 270M token streaming, and Sensor HAT I/O" />
+</p>
+
 ---
 
 ## What Is This Project? (Start Here)
@@ -46,7 +54,7 @@ If you are new to embedded AI or have never seen a **Coralboard** before, here i
 
 | Try This on the Board | What Runs On-Device | Physical & Dashboard Response |
 | :--- | :--- | :--- |
-| Show **Rock / Paper / Scissors** above the camera | `rps_int8_npu.vmfb` on **Torq NPU** (`~1.4 ms`) + YCbCr hand geometry | **Red** (Rock, 1 beep), **Green** (Paper, 2 beeps), **Blue** (Scissors, 3 beeps) |
+| Show **Rock / Paper / Scissors** above the camera | `rps_int8_npu.vmfb` on **Torq NPU** (`~1.4 ms`) + inscribed-palm hand landmarks | **Red** (Rock), **Green** (Paper), **Blue** (Scissors) + live SVG hand keypoints *(optional buzzer)* |
 | Say **"Hey Coral"** → *"이 더하기 삼은 몇이야?"* (*"What is 2 plus 3?"*) | `kws2025` → `Silero VAD` → `SenseVoice-Small` → Math Parser / **Gemma 3 270M** | Computes `2 + 3 = 5` → **Yellow LED** pulses and **buzzer beeps 5 times** |
 | Say **"Hey Coral"** → *"딸기 우유랑 딸기 케이크가 좋아"* → *"방금 딸기 몇 번 말했어?"* | `SenseVoice-Small` → Deterministic Word-Count Router | Counts exact occurrences (`2`) → **Magenta LED** + **2 buzzer beeps** |
 | Say **"Hey Coral"** → *"오늘 기분 정말 좋다!"* (*"I feel great today!"*) | `SenseVoice-Small` → **Gemma 3 270M** (`llama.cpp` + GBNF grammar) | Classifies sentiment in `~1.0 s` → **Green** (Positive), **Red** (Negative), or **Blue** (Neutral) |
@@ -369,7 +377,9 @@ Because deployment and hardware initialization are codified in [app/start_demo.s
 .
 ├── assets/
 │   ├── coralboard.png          # Synaptics Coralboard SL2619 hardware photo
+│   ├── dashboard_demo.png      # Live Web Dashboard preview (vision, range chart, LLM stream)
 │   └── agy_terminal_demo.gif   # Terminal agent development & verification recording
+├── connect_dashboard.sh        # Auto-reconnecting macOS/Linux USB-C tunnel -> localhost:8090
 ├── app/
 │   ├── main.py                 # Unified vision, voice, HAT I/O, and dashboard entry point
 │   ├── camera.py               # OV5647 GStreamer NV12 capture, warmup & stall watchdog

@@ -1008,7 +1008,13 @@ function renderLandmarks(lm, detected) {
 
   if (lm.contour && lm.contour.length >= 3) {
     const pts = lm.contour.map(([x, y]) => `${(x * W).toFixed(1)},${(y * H).toFixed(1)}`).join(' ');
-    parts.push(`<polygon points="${pts}" fill="rgba(26,115,232,0.12)" stroke="rgba(26,115,232,0.72)" stroke-width="2" stroke-linejoin="round"/>`);
+    parts.push(`<polygon points="${pts}" fill="rgba(26,115,232,0.10)" stroke="rgba(26,115,232,0.72)" stroke-width="2" stroke-linejoin="round"/>`);
+  }
+
+  // Inscribed palm reference circle (shows exact finger-extension threshold)
+  if (lm.palm_r && lm.palm_r > 0.01) {
+    const pr = lm.palm_r * W;
+    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${pr.toFixed(1)}" fill="none" stroke="rgba(26,115,232,0.38)" stroke-width="1.5" stroke-dasharray="4 4"/>`);
   }
 
   // Skeleton rays from palm center -> fingertip / knuckle points
@@ -1370,9 +1376,11 @@ async function poll() {
     document.getElementById('cam-fps').textContent = `CAM ${s.camera_fps.toFixed(1)} fps · NV12`;
     document.getElementById('pred-label').textContent = s.prediction.display_label;
     document.getElementById('pred-conf').textContent = (s.prediction.confidence * 100).toFixed(1) + '%';
+    const lm = s.model === 'gesture' ? s.prediction.landmarks : null;
+    const fCnt = lm && lm.fingers != null ? `${lm.fingers} fingers` : `valleys ${s.prediction.valleys || 0}`;
     document.getElementById('gate-info').textContent =
-      `${s.prediction.detected ? 'Detected' : 'Idle'} · skin ${((s.prediction.skin_ratio || 0) * 100).toFixed(1)}% · fg ${((s.prediction.fg_ratio || 0) * 100).toFixed(1)}% · valleys ${s.prediction.valleys || 0}`;
-    renderLandmarks(s.model === 'gesture' ? s.prediction.landmarks : null, !!s.prediction.detected);
+      `${s.prediction.detected ? 'Detected' : 'Idle'} · ${fCnt} · fg ${((s.prediction.fg_ratio || 0) * 100).toFixed(1)}% · solidity ${(s.prediction.solidity || 0).toFixed(2)}`;
+    renderLandmarks(lm, !!s.prediction.detected);
 
     document.getElementById('probs').innerHTML = (s.prediction.top_k || []).slice(0, 4).map(([k, v]) => `
       <div class="prob-row">

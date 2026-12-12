@@ -125,11 +125,13 @@ class TorqVisionEngine:
             for b in ("npu", "cpu")
         }
 
-        # Temporal smoothing for gesture stability (6-frame probability average, ~180ms)
-        self._gesture_prob_window: deque = deque(maxlen=6)
-        # Adaptive background model for no-hand rejection + auto re-anchor when board moves
-        self._bg_gray: Optional[np.ndarray] = None
-        self._prev_gray: Optional[np.ndarray] = None
+        # Temporal smoothing for gesture stability (5-frame probability average, ~150ms)
+        self._gesture_prob_window: deque = deque(maxlen=5)
+        # 3-channel (Y, Cb, Cr) 120x120 background model + dead-still auto re-anchor
+        self._bg_y: Optional[np.ndarray] = None
+        self._bg_cb: Optional[np.ndarray] = None
+        self._bg_cr: Optional[np.ndarray] = None
+        self._prev_y: Optional[np.ndarray] = None
         self._bg_warmup_frames = 0
         self._static_bg_frames = 0
 
@@ -137,8 +139,10 @@ class TorqVisionEngine:
 
     def recalibrate_background(self) -> None:
         with self._lock:
-            self._bg_gray = None
-            self._prev_gray = None
+            self._bg_y = None
+            self._bg_cb = None
+            self._bg_cr = None
+            self._prev_y = None
             self._bg_warmup_frames = 0
             self._static_bg_frames = 0
             self._gesture_prob_window.clear()
@@ -210,60 +214,144 @@ class TorqVisionEngine:
     def _analyze_hand_geometry(
         self,
         fg_mask_120: np.ndarray,
-        fg_skin_mask_120: np.ndarray,
-        fg_skin_ratio: float,
         roi_box: Tuple[int, int, int, int],
         frame_w: int,
         frame_h: int,
     ) -> Tuple[np.ndarray, int, float, Optional[dict]]:
-        """Fast (<1.0 ms) 120x120 hand silhouette geometry + landmark keypoints (palm, fingertips, valleys)."""
+        """Fast (<1.0 ms) inscribed-palm distance-transform + radial-peak fingertip landmark detector.
+
+        1. Uses 3-channel background-subtracted hand silhouette (immune to wooden ceilings & backlighting).
+        2. Finds exact palm center (cx, cy) & inscribed radius R via cv2.distanceTransform.
+        3. Detects true extended fingertips as radial distance peaks (>1.56*R) along the contour,
+           excluding ROI border pixels where the wrist enters.
+        4. Maps extended finger count (0 -> Rock, 1-2 -> Scissors, 3-5 -> Paper) with crisp landmarks.
+        """
         g_size = 120
-        if fg_skin_ratio >= 0.030:
-            mask = (fg_skin_mask_120.astype(np.uint8)) * 255
-        else:
-            # Backlit hand silhouette fallback (works cleanly against bright overhead ceiling lights)
-            mask = (fg_mask_120.astype(np.uint8)) * 255
+        mask = (fg_mask_120.astype(np.uint8)) * 255
 
-        # Clean stray specks and close palm holes while keeping inter-finger gaps sharp
-        k_open = np.ones((3, 3), np.uint8)
-        k_close = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+        # Keep morphological kernels small (3x3) so narrow inter-finger gaps NEVER merge into a mitten!
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k3)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k3)
 
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         if not contours:
             return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
 
         cnt = max(contours, key=cv2.contourArea)
         area = float(cv2.contourArea(cnt))
-        if area < 420.0 or area > (g_size * g_size * 0.78):
+        if area < 520.0 or area > (g_size * g_size * 0.72):
             return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
 
-        # Fill interior holes so skin highlights/shadows inside the palm never distort solidity/valleys
-        filled = np.zeros_like(mask)
+        # Fill interior holes cleanly so distanceTransform finds the true solid palm center
+        filled = np.zeros((g_size, g_size), dtype=np.uint8)
         cv2.drawContours(filled, [cnt], -1, 255, thickness=cv2.FILLED)
-        contours2, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours2:
-            cnt = max(contours2, key=cv2.contourArea)
-            area = float(cv2.contourArea(cnt))
+        contours2, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours2:
+            return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
+        cnt = max(contours2, key=cv2.contourArea)
+        area = float(cv2.contourArea(cnt))
+
+        # Fast inscribed palm circle via 3x3 Euclidean distance transform (~0.2 ms)
+        dist_map = cv2.distanceTransform(filled, cv2.DIST_L2, 3)
+        _, max_r, _, max_loc = cv2.minMaxLoc(dist_map)
+        palm_r = float(max_r)
+        if palm_r < 8.0:
+            return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
+        cx_g, cy_g = float(max_loc[0]), float(max_loc[1])
 
         hull_pts = cv2.convexHull(cnt)
         hull_area = float(cv2.contourArea(hull_pts))
         solidity = area / max(hull_area, 1.0)
-        bx, by, bw, bh = cv2.boundingRect(cnt)
-        max_dim = float(max(bw, bh, 1))
-        min_dim = float(max(min(bw, bh), 1))
-        aspect = max_dim / min_dim
-        bbox_fill = area / max(float(bw * bh), 1.0)
 
-        # Palm center from contour moments (fallback to bbox center)
-        m = cv2.moments(cnt)
-        if m["m00"] > 1e-3:
-            cx_g = float(m["m10"] / m["m00"])
-            cy_g = float(m["m01"] / m["m00"])
-        else:
-            cx_g = float(bx + bw * 0.5)
-            cy_g = float(by + bh * 0.5)
+        # Extract radial distance profile along the contour around the true palm center
+        pts = cnt[:, 0, :].astype(np.float32)  # shape (N, 2)
+        n_pts = len(pts)
+        if n_pts < 20:
+            return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
+
+        dx = pts[:, 0] - cx_g
+        dy = pts[:, 1] - cy_g
+        radii = np.hypot(dx, dy)
+        angles = np.arctan2(dy, dx)
+
+        # Circular moving-average smoothing (window=5) + vectorized local-max peak finder (<0.1 ms in NumPy/OpenCV!)
+        pad = 2
+        r_pad = np.concatenate([radii[-pad:], radii, radii[:pad]])
+        r_smooth = np.convolve(r_pad, np.ones(5, dtype=np.float32) / 5.0, mode="valid")
+
+        # Identify ONLY the single wrist entry edge (do NOT discard fingertips touching the top edge!)
+        border_margin = 3.0
+        edge_masks = {
+            "bottom": pts[:, 1] >= (g_size - 1 - border_margin),
+            "top": pts[:, 1] <= border_margin,
+            "left": pts[:, 0] <= border_margin,
+            "right": pts[:, 0] >= (g_size - 1 - border_margin),
+        }
+        # Pick the edge with the largest contiguous wrist contact (default bias toward bottom if tied)
+        wrist_edge = max(
+            edge_masks.keys(),
+            key=lambda k: int(edge_masks[k].sum()) + (6 if k == "bottom" and edge_masks[k].sum() >= 6 else 0),
+        )
+        on_wrist = edge_masks[wrist_edge] if int(edge_masks[wrist_edge].sum()) >= 5 else np.zeros(n_pts, dtype=bool)
+        wrist_angle: Optional[float] = None
+        if np.any(on_wrist):
+            wx = float(np.mean(dx[on_wrist]))
+            wy = float(np.mean(dy[on_wrist]))
+            if wx * wx + wy * wy > 16.0:
+                wrist_angle = float(np.arctan2(wy, wx))
+
+        def _ang_diff(a: float, b: float) -> float:
+            d = (a - b + np.pi) % (2.0 * np.pi) - np.pi
+            return abs(float(d))
+
+        # Vectorized circular dilation finds true extended fingertips (>= 1.38 * palm_r; handles close-up hands too!)
+        tip_thresh = max(palm_r * 1.38, palm_r + 7.5)
+        win = max(5, min(14, n_pts // 28))
+        r_wrap = np.concatenate([r_smooth[-win:], r_smooth, r_smooth[:win]]).reshape(1, -1)
+        r_dil = cv2.dilate(r_wrap, np.ones((1, 2 * win + 1), dtype=np.uint8))[0, win : win + n_pts]
+        peak_mask = (~on_wrist) & (r_smooth >= tip_thresh) & (r_smooth >= (r_dil - 1e-4))
+        peak_indices = np.flatnonzero(peak_mask)
+
+        cand_tips: List[Tuple[float, float, float, float, int]] = []
+        for idx_i in peak_indices:
+            i = int(idx_i)
+            ang_i = float(angles[i])
+            if wrist_angle is not None and _ang_diff(ang_i, wrist_angle) < 0.65:
+                continue
+            cand_tips.append((float(r_smooth[i]), float(pts[i, 0]), float(pts[i, 1]), ang_i, i))
+
+        # Sort strongest peaks first and deduplicate by angle (>= 14 deg) & distance (>= 0.45 * palm_r)
+        cand_tips.sort(key=lambda t: t[0], reverse=True)
+        tips_g: List[Tuple[float, float, float, int]] = []
+        min_sep2 = (0.45 * palm_r) ** 2
+        for r_val, tx, ty, tang, tidx in cand_tips:
+            if all((tx - ux) ** 2 + (ty - uy) ** 2 >= min_sep2 and _ang_diff(tang, uang) >= 0.24 for ux, uy, uang, _ in tips_g):
+                tips_g.append((tx, ty, tang, tidx))
+            if len(tips_g) >= 5:
+                break
+
+        # Order fingertips along contour order to locate exact inter-finger valleys between consecutive tips
+        tips_g.sort(key=lambda t: t[3])
+        valley_pts_g: List[Tuple[float, float]] = []
+        if len(tips_g) >= 2:
+            for k in range(len(tips_g)):
+                i1 = tips_g[k][3]
+                i2 = tips_g[(k + 1) % len(tips_g)]
+                i2 = i2[3]
+                span = (i2 - i1) % n_pts
+                if span < 4 or span > int(n_pts * 0.55):
+                    continue
+                idxs = (i1 + np.arange(2, span - 1)) % n_pts
+                valid = idxs[~on_wrist[idxs]]
+                if valid.size == 0:
+                    continue
+                best_idx = int(valid[int(np.argmin(r_smooth[valid]))])
+                if float(r_smooth[best_idx]) < palm_r * 1.48:
+                    valley_pts_g.append((float(pts[best_idx, 0]), float(pts[best_idx, 1])))
+
+        n_fingers = len(tips_g)
+        valleys = len(valley_pts_g)
 
         # Map 120x120 ROI coords -> normalized [0..1] full-frame coords
         x1, y1, x2, y2 = roi_box
@@ -275,90 +363,30 @@ class TorqVisionEngine:
             fy = (y1 + (py / g_size) * roi_h) / float(frame_h)
             return [round(fx, 4), round(fy, 4)]
 
-        # Fine contour approximation preserves sharp V-valleys between fingers
-        eps = 0.008 * cv2.arcLength(cnt, True)
-        approx = cv2.approxPolyDP(cnt, eps, True)
-        hull_idx = cv2.convexHull(approx, returnPoints=False)
-
-        valleys = 0
-        max_depth_ratio = 0.0
-        valley_pts_g: List[Tuple[float, float]] = []
-        raw_tip_pts_g: List[Tuple[float, float]] = []
-
-        if hull_idx is not None and len(hull_idx) >= 3 and len(approx) >= 4:
-            try:
-                defects = cv2.convexityDefects(approx, hull_idx)
-            except cv2.error:
-                defects = None
-            if defects is not None:
-                min_depth = max(3.0, 0.085 * max_dim)
-                for i in range(defects.shape[0]):
-                    s, e, f, d = defects[i, 0]
-                    depth = d / 256.0
-                    if depth < min_depth:
-                        continue
-                    start = approx[s][0].astype(np.float32)
-                    end = approx[e][0].astype(np.float32)
-                    far = approx[f][0].astype(np.float32)
-                    v1 = start - far
-                    v2 = end - far
-                    n1 = float(np.linalg.norm(v1))
-                    n2 = float(np.linalg.norm(v2))
-                    if n1 < 1e-3 or n2 < 1e-3:
-                        continue
-                    cos_a = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
-                    angle_deg = float(np.degrees(np.arccos(cos_a)))
-                    if angle_deg < 100.0:
-                        valleys += 1
-                        max_depth_ratio = max(max_depth_ratio, depth / max_dim)
-                        valley_pts_g.append((float(far[0]), float(far[1])))
-                        raw_tip_pts_g.append((float(start[0]), float(start[1])))
-                        raw_tip_pts_g.append((float(end[0]), float(end[1])))
-
-        # Deduplicate nearby fingertip candidates (within 10% of hand size) and keep top 5 farthest from palm
-        dedup_tips: List[Tuple[float, float]] = []
-        merge_r = max(6.0, 0.12 * max_dim)
-        for tx, ty in raw_tip_pts_g:
-            if all((tx - ux) ** 2 + (ty - uy) ** 2 > merge_r ** 2 for ux, uy in dedup_tips):
-                dedup_tips.append((tx, ty))
-        if not dedup_tips:
-            # For compact fist (0 valleys), mark top hull vertices farthest from palm as knuckle landmarks
-            hull_flat = [tuple(map(float, p[0])) for p in hull_pts]
-            hull_flat.sort(key=lambda p: (p[0] - cx_g) ** 2 + (p[1] - cy_g) ** 2, reverse=True)
-            for tx, ty in hull_flat:
-                if all((tx - ux) ** 2 + (ty - uy) ** 2 > merge_r ** 2 for ux, uy in dedup_tips):
-                    dedup_tips.append((tx, ty))
-                if len(dedup_tips) >= 4:
-                    break
-        dedup_tips.sort(key=lambda p: (p[0] - cx_g) ** 2 + (p[1] - cy_g) ** 2, reverse=True)
-        dedup_tips = dedup_tips[:5]
-
-        # Coarser contour (~16-24 vertices) for smooth lightweight SVG outline
-        outline = cv2.approxPolyDP(cnt, 0.018 * cv2.arcLength(cnt, True), True)
-        contour_norm = [_norm_pt(float(p[0][0]), float(p[0][1])) for p in outline[:32]]
+        outline = cv2.approxPolyDP(cnt, 0.015 * cv2.arcLength(cnt, True), True)
+        contour_norm = [_norm_pt(float(p[0][0]), float(p[0][1])) for p in outline[:36]]
 
         landmarks = {
             "palm": _norm_pt(cx_g, cy_g),
-            "tips": [_norm_pt(tx, ty) for tx, ty in dedup_tips],
+            "palm_r": round((palm_r / g_size) * (roi_w / float(frame_w)), 4),
+            "fingers": n_fingers,
+            "tips": [_norm_pt(tx, ty) for tx, ty, _, _ in tips_g],
             "valleys": [_norm_pt(vx, vy) for vx, vy in valley_pts_g[:4]],
             "contour": contour_norm,
         }
 
-        # Clean geometric mapping [rock, paper, scissor, _unknown_]
-        if valleys >= 3 or (valleys == 2 and solidity < 0.72 and aspect < 1.32 and bbox_fill < 0.54):
-            probs = np.array([0.04, 0.90, 0.06, 0.0], dtype=np.float32)
-        elif valleys in (1, 2):
-            if valleys == 1 and max_depth_ratio < 0.12 and solidity > 0.87:
-                probs = np.array([0.80, 0.04, 0.16, 0.0], dtype=np.float32)
+        # Clean, physically grounded Rock / Paper / Scissors mapping from extended finger count
+        if n_fingers == 0:
+            probs = np.array([0.94, 0.03, 0.03, 0.0], dtype=np.float32)
+        elif n_fingers == 1:
+            if solidity >= 0.78:
+                probs = np.array([0.82, 0.06, 0.12, 0.0], dtype=np.float32)
             else:
-                probs = np.array([0.05, 0.07, 0.88, 0.0], dtype=np.float32)
+                probs = np.array([0.15, 0.10, 0.75, 0.0], dtype=np.float32)
+        elif n_fingers == 2:
+            probs = np.array([0.04, 0.06, 0.90, 0.0], dtype=np.float32)
         else:
-            if solidity >= 0.79:
-                probs = np.array([0.90, 0.04, 0.06, 0.0], dtype=np.float32)
-            elif aspect >= 1.36:
-                probs = np.array([0.14, 0.12, 0.74, 0.0], dtype=np.float32)
-            else:
-                probs = np.array([0.24, 0.60, 0.16, 0.0], dtype=np.float32)
+            probs = np.array([0.03, 0.92, 0.05, 0.0], dtype=np.float32)
 
         return probs, valleys, round(solidity, 3), landmarks
 
@@ -377,64 +405,80 @@ class TorqVisionEngine:
 
         # --- Stage 2: Preprocess + Fast Native NV12 Presence Gate (<0.2 ms) ---
         t_pre0 = time.perf_counter()
-        # Native NV12 Y & UV planes at crisp 120x120 resolution
+        # Native NV12 Y, Cb, Cr planes at crisp 120x120 resolution
         y_sub = nv12[y1:y2:4, x1:x2:4]
         y_sub_f = y_sub.astype(np.float32)
         uv_plane = nv12[height:, :].reshape(height // 2, width // 2, 2)
         uv_sub = uv_plane[y1 // 2 : y2 // 2 : 2, x1 // 2 : x2 // 2 : 2]
         cb_sub = uv_sub[:, :, 0]
         cr_sub = uv_sub[:, :, 1]
-        # Exclude clipped white ceiling (y>235) and deep black objects (y<28) from skin mask
+        cb_f = cb_sub.astype(np.float32)
+        cr_f = cr_sub.astype(np.float32)
         skin_mask = (y_sub >= 28) & (y_sub <= 235) & (cr_sub >= 130) & (cr_sub <= 178) & (cb_sub >= 74) & (cb_sub <= 128)
 
-        # Adaptive 84x84 grayscale background diff for foreground hand/object presence
+        # 84x84 grayscale for Torq NPU RPS CNN
         gray_roi = nv12[y1:y2, x1:x2]
         small_gray = cv2.resize(gray_roi, (84, 84), interpolation=cv2.INTER_AREA).astype(np.float32)
-        frame_motion = float(np.abs(small_gray - self._prev_gray).mean()) if self._prev_gray is not None else 0.0
-        self._prev_gray = small_gray.copy()
+        frame_motion = float(np.abs(y_sub_f - self._prev_y).mean()) if self._prev_y is not None else 0.0
+        self._prev_y = y_sub_f.copy()
 
-        if self._bg_gray is None or self._bg_warmup_frames < 15:
-            if self._bg_gray is None:
-                self._bg_gray = small_gray.copy()
+        # 3-channel (Y, Cb, Cr) background model: warmup 40 frames (~1.2s) so initial AE settles first!
+        if self._bg_y is None or self._bg_warmup_frames < 40:
+            if self._bg_y is None:
+                self._bg_y = y_sub_f.copy()
+                self._bg_cb = cb_f.copy()
+                self._bg_cr = cr_f.copy()
             else:
-                self._bg_gray = 0.75 * self._bg_gray + 0.25 * small_gray
+                self._bg_y = 0.70 * self._bg_y + 0.30 * y_sub_f
+                self._bg_cb = 0.70 * self._bg_cb + 0.30 * cb_f
+                self._bg_cr = 0.70 * self._bg_cr + 0.30 * cr_f
             self._bg_warmup_frames += 1
             fg_ratio = 0.0
             fg_skin_ratio = 0.0
             fg_mask_120 = np.zeros_like(skin_mask, dtype=bool)
-            fg_skin_mask = np.zeros_like(skin_mask, dtype=bool)
         else:
-            bg_120 = cv2.resize(self._bg_gray, (120, 120), interpolation=cv2.INTER_LINEAR)
-            fg_mask_120 = np.abs(y_sub_f - bg_120) > 18.0
+            dy_bg = np.abs(y_sub_f - self._bg_y)
+            dcb_bg = np.abs(cb_f - self._bg_cb)
+            dcr_bg = np.abs(cr_f - self._bg_cr)
+            # Exclude clipped white ceiling lamps (y >= 225) and deep black objects (y <= 28)
+            valid_luma = (y_sub > 28) & (y_sub < 225)
+            raw_fg = ((dy_bg > 20.0) | (dcb_bg > 8.5) | (dcr_bg > 8.5)) & valid_luma
+            # Small 3x3 bridge preserves narrow finger gaps without merging fingers into a mitten
+            fg_dil = cv2.dilate(raw_fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            fg_mask_120 = raw_fg | (skin_mask & fg_dil)
             fg_ratio = float(fg_mask_120.mean())
-            fg_skin_mask = skin_mask & fg_mask_120
-            fg_skin_ratio = float(fg_skin_mask.mean())
+            fg_skin_ratio = float((skin_mask & fg_mask_120).mean())
 
         skin_ratio = fg_skin_ratio
 
-        # Auto re-anchor background if the board was moved/rotated (static scene for ~2s with high non-hand fg)
-        if fg_ratio > 0.78 and self._bg_gray is not None:
-            self._bg_gray = 0.50 * self._bg_gray + 0.50 * small_gray
+        # Auto-reanchor background when AE shifts globally (>65% of frame) OR scene is static for ~1.5s
+        # (OV5647 sensor noise on an empty ceiling is ~2.0-3.5, so threshold < 4.5 reliably detects static room)
+        if fg_ratio > 0.65 and self._bg_y is not None:
+            self._bg_y = 0.40 * self._bg_y + 0.60 * y_sub_f
+            self._bg_cb = 0.40 * self._bg_cb + 0.60 * cb_f
+            self._bg_cr = 0.40 * self._bg_cr + 0.60 * cr_f
             self._static_bg_frames = 0
             hand_present = False
-        elif fg_ratio > 0.14 and fg_skin_ratio < 0.07 and frame_motion < 3.2:
+        elif fg_ratio > 0.06 and frame_motion < 4.5:
             self._static_bg_frames += 1
-            if self._static_bg_frames >= 60 and self._bg_gray is not None:
-                # Board was moved to a new static angle -> cleanly adopt new ceiling/room background!
-                self._bg_gray = small_gray.copy()
+            if self._static_bg_frames >= 50 and self._bg_y is not None:
+                self._bg_y = y_sub_f.copy()
+                self._bg_cb = cb_f.copy()
+                self._bg_cr = cr_f.copy()
                 self._static_bg_frames = 0
                 fg_ratio = 0.0
                 fg_skin_ratio = 0.0
                 skin_ratio = 0.0
                 hand_present = False
             else:
-                hand_present = (fg_skin_ratio >= 0.030) or (0.09 <= fg_ratio <= 0.68)
+                hand_present = 0.05 <= fg_ratio <= 0.65
         else:
             self._static_bg_frames = 0
-            # Responsive detection for BOTH front-lit bare hands AND backlit hands against bright ceilings
-            hand_present = (fg_skin_ratio >= 0.030) or (0.09 <= fg_ratio <= 0.68)
-            if not hand_present and fg_ratio < 0.06 and self._bg_gray is not None:
-                self._bg_gray = 0.992 * self._bg_gray + 0.008 * small_gray
+            hand_present = 0.05 <= fg_ratio <= 0.65
+            if not hand_present and fg_ratio < 0.05 and self._bg_y is not None:
+                self._bg_y = 0.99 * self._bg_y + 0.01 * y_sub_f
+                self._bg_cb = 0.99 * self._bg_cb + 0.01 * cb_f
+                self._bg_cr = 0.99 * self._bg_cr + 0.01 * cr_f
 
         if model_key == "gesture":
             # Samplewise mean & std normalization matching SiliconLabs MLTK training pipeline
@@ -479,10 +523,9 @@ class TorqVisionEngine:
                 ]
             else:
                 geo_probs, valleys, solidity, landmarks = self._analyze_hand_geometry(
-                    fg_mask_120, fg_skin_mask, fg_skin_ratio, (x1, y1, x2, y2), width, height
+                    fg_mask_120, (x1, y1, x2, y2), width, height
                 )
                 if landmarks is None or geo_probs[3] > 0.5:
-                    # No valid hand contour -> stay clean in Waiting state instead of noisy CNN guesses
                     self._gesture_prob_window.clear()
                     label = "_unknown_"
                     conf = 0.0
@@ -494,8 +537,8 @@ class TorqVisionEngine:
                         ("scissor", 0.0),
                     ]
                 else:
-                    # Fuse Torq NPU LiteRT CNN output (25%) + filled hand silhouette geometry (75%)
-                    fused = 0.25 * cnn_probs + 0.75 * geo_probs
+                    # Fuse Torq NPU LiteRT CNN (35%) + inscribed-palm radial finger count (65%)
+                    fused = 0.35 * cnn_probs + 0.65 * geo_probs
                     s = float(fused.sum())
                     if s > 1e-6:
                         fused = fused / s
