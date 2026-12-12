@@ -750,6 +750,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="status-strip">
+      <span class="status-item"><i id="dot-conn" class="dot green"></i><span id="lbl-conn">Connected</span></span>
       <span class="status-item"><i id="dot-backend" class="dot"></i><span id="lbl-backend">Torq NPU</span></span>
       <span class="status-item"><i id="dot-budget" class="dot green"></i><span id="lbl-budget">33.3 ms pass</span></span>
       <span class="status-item" id="lbl-fps">-- fps</span>
@@ -950,10 +951,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="hat-row">
         <span class="hat-label">Buzzer</span>
         <button id="btn-mute" class="subtle" onclick="ctrl({toggle_mute:true})">Audio ON</button>
+        <button id="btn-gbeep" class="subtle" onclick="ctrl({toggle_gesture_beep:true})">Gesture Beep: OFF</button>
         <button class="subtle" onclick="ctrl({trigger_wake:true})">Wake Chime</button>
-        <button class="subtle" onclick="ctrl({beep:'rock'})">Rock</button>
-        <button class="subtle" onclick="ctrl({beep:'paper'})">Paper</button>
-        <button class="subtle" onclick="ctrl({beep:'scissor'})">Scissor</button>
+        <button class="subtle" onclick="ctrl({beep:'rock'})">Test Beep</button>
       </div>
 
       <div id="hat-foot" class="foot-note">MLT-9650 ready · Short button = NPU/CPU · Long button = Mute</div>
@@ -968,6 +968,27 @@ let lastSeries = [];
 let hoverIdx = -1;
 let pollTimer = null;
 let currentInterval = 260;
+let pollInFlight = false;
+let wasOffline = false;
+let failStreak = 0;
+let streamRetryTimer = null;
+
+function reloadStream() {
+  const img = document.getElementById('stream');
+  if (!img) return;
+  img.src = '/stream.mjpg?r=' + Date.now();
+}
+
+const streamImg = document.getElementById('stream');
+if (streamImg) {
+  streamImg.addEventListener('error', () => {
+    if (streamRetryTimer) return;
+    streamRetryTimer = setTimeout(() => {
+      streamRetryTimer = null;
+      if (!wasOffline) reloadStream();
+    }, 1800);
+  });
+}
 
 function setChartMode(mode) {
   chartMode = mode;
@@ -1229,19 +1250,33 @@ function drawRangeChart(series) {
 
 window.addEventListener('resize', () => drawRangeChart(lastSeries));
 
-function reschedule(fast) {
-  const want = fast ? 90 : 260;
-  if (want !== currentInterval) {
-    currentInterval = want;
+function reschedule(ms) {
+  if (ms !== currentInterval) {
+    currentInterval = ms;
     clearInterval(pollTimer);
     pollTimer = setInterval(poll, currentInterval);
   }
 }
 
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  const ac = new AbortController();
+  const tid = setTimeout(() => ac.abort(), 1400);
   try {
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', { signal: ac.signal, cache: 'no-store' });
+    clearTimeout(tid);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const s = await r.json();
+
+    // Auto-heal MJPEG camera stream immediately when USB reconnects or board finishes rebooting
+    if (wasOffline) {
+      wasOffline = false;
+      reloadStream();
+    }
+    failStreak = 0;
+    document.getElementById('lbl-conn').textContent = 'Connected';
+    document.getElementById('dot-conn').className = 'dot green';
 
     // Header status strip
     const isNpu = s.backend === 'npu';
@@ -1309,7 +1344,7 @@ async function poll() {
     const llm = s.hat.llm || {};
     const st = llm.stream || {};
     const generating = !!llm.generating;
-    reschedule(generating);
+    reschedule(generating ? 90 : 260);
 
     const pulse = document.getElementById('llm-pulse');
     pulse.className = 'pulse-dot ' + (generating ? 'live' : (llm.ready ? 'ready' : ''));
@@ -1398,9 +1433,25 @@ async function poll() {
     const bm = document.getElementById('btn-mute');
     bm.textContent = buzz.muted ? 'Muted' : (buzz.sounding ? 'Beeping' : 'Audio ON');
     bm.className = buzz.muted ? 'danger-soft' : 'active';
+    const bgb = document.getElementById('btn-gbeep');
+    if (bgb) {
+      bgb.textContent = buzz.gesture_beep ? 'Gesture Beep: ON' : 'Gesture Beep: OFF';
+      bgb.className = buzz.gesture_beep ? 'active' : 'subtle';
+    }
     document.getElementById('hat-foot').textContent =
       `MLT-9650 · ${buzz.beep_count || 0} beeps · last ${buzz.last_pattern || 'none'} · Board NPU LED ${led.npu_led ? 'ON' : 'OFF'}`;
-  } catch (e) {}
+  } catch (e) {
+    clearTimeout(tid);
+    failStreak += 1;
+    if (failStreak >= 2) {
+      wasOffline = true;
+      document.getElementById('lbl-conn').textContent = 'Reconnecting…';
+      document.getElementById('dot-conn').className = 'dot amber';
+      reschedule(1000);
+    }
+  } finally {
+    pollInFlight = false;
+  }
 }
 
 pollTimer = setInterval(poll, currentInterval);

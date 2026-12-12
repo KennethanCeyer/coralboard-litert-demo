@@ -285,10 +285,18 @@ ssh root@fe80::aca5:1eff:fee2:564c%en8 "chmod +x /home/root/coral_demo/app/start
 
 The board serves a real-time MJPEG camera view, latency budget bar, NPU/CPU switcher, voice history, and HAT controls on port `8090`.
 
-#### On macOS (via USB-C SSH Tunnel — No `adb` Needed)
+#### On macOS / Linux (Auto-Reconnecting USB-C Tunnel — Recommended)
+
+Use the included helper script, which automatically detects the Coralboard USB-C NCM interface and reconnects whenever the board is unplugged or power-cycled (the web UI also auto-reattaches the MJPEG camera feed with zero page refresh):
 
 ```bash
-# Forward board port 8090 to your MacBook localhost:8090
+./connect_dashboard.sh
+# Opens auto-reconnecting tunnel -> http://127.0.0.1:8090
+```
+
+Or run the single-shot SSH tunnel manually:
+
+```bash
 ssh -N -L 8090:127.0.0.1:8090 root@fe80::aca5:1eff:fee2:564c%en8
 ```
 

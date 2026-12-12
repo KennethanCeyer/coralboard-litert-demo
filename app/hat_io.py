@@ -289,8 +289,12 @@ class ActiveBuzzerController:
         with self._lock:
             if self._muted and not force_unmuted:
                 return False
+            # Never queue overlapping beeps or spam rapid bursts
+            if self._sounding or not self._queue.empty():
+                return False
             now = time.monotonic()
-            if not force_unmuted and (now - self._last_beep_ts) < 0.45:
+            min_gap = 0.35 if force_unmuted else 1.5
+            if (now - self._last_beep_ts) < min_gap:
                 return False
             self._last_beep_ts = now
             self._last_pattern = pattern_name
@@ -305,9 +309,11 @@ class ActiveBuzzerController:
             return False
 
     def play_count(self, n: int, on_pulse: Optional[Callable[[bool], None]] = None) -> bool:
-        """Beep exact count n times (grouped in 5s) with optional LED sync callback."""
-        n = max(0, min(int(n), 25))
+        """Beep exact count n times (capped at 10 to prevent noise spam) with LED sync."""
+        n = max(0, min(int(n), 10))
         with self._lock:
+            if self._sounding or not self._queue.empty():
+                return False
             self._last_beep_ts = time.monotonic()
             self._last_pattern = f"count:{n}"
             self._beep_count += max(1, n)
@@ -320,10 +326,18 @@ class ActiveBuzzerController:
         except queue.Full:
             return False
 
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
     def set_muted(self, muted: bool) -> None:
         with self._lock:
             self._muted = bool(muted)
         if muted:
+            self._drain_queue()
             self._set_active(False)
 
     def toggle_mute(self) -> bool:
@@ -331,6 +345,7 @@ class ActiveBuzzerController:
             self._muted = not self._muted
             muted = self._muted
         if muted:
+            self._drain_queue()
             self._set_active(False)
         return muted
 

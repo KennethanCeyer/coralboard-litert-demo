@@ -68,6 +68,7 @@ class CoralboardDemoApp:
         self._cand_streak = 0
         self._boot_ts = time.monotonic()
         self._last_gesture_beep_ts = 0.0
+        self._gesture_beep_enabled = False  # Silent vision by default (prevents noisy buzzer spam)
         self._last_budget_over = False
 
         # Rolling 1-second time-series buckets (last 90s) for range chart telemetry
@@ -214,12 +215,13 @@ class CoralboardDemoApp:
                 self._cand_gesture = cur
                 self._cand_streak = 1
 
-            # Require 12 consecutive stable frames (~350ms), 6s post-boot grace, and 4.0s cooldown before beeping
+            # Require 12 consecutive stable frames (~350ms); only beep if gesture_beep is explicitly enabled
             if cur != "_unknown_" and self._cand_streak >= 12:
                 self.led.set_color(GESTURE_LED_MAP[cur])
                 now = time.monotonic()
                 if (
-                    cur != self._last_gesture
+                    self._gesture_beep_enabled
+                    and cur != self._last_gesture
                     and (now - self._boot_ts) >= 6.0
                     and (now - self._last_gesture_beep_ts) >= 4.0
                 ):
@@ -338,7 +340,7 @@ class CoralboardDemoApp:
             "benchmarks": self.engine.get_benchmark_summary(),
             "hat": {
                 "led": self.led.get_state(),
-                "buzzer": self.buzzer.get_state(),
+                "buzzer": {**self.buzzer.get_state(), "gesture_beep": self._gesture_beep_enabled},
                 "voice": self.voice.get_state(),
                 "llm": self.llm.get_state(),
                 "button": self.button.get_state(),
@@ -347,17 +349,13 @@ class CoralboardDemoApp:
 
     def handle_control(self, payload: dict) -> dict:
         if "backend" in payload:
-            prev_be = self.engine.backend
             be = self.engine.set_backend(str(payload["backend"]))
             self.led.set_npu_indicator(be == "npu")
-            if be != prev_be:
-                self.buzzer.play("npu" if be == "npu" else "cpu")
         if "model" in payload:
             self.engine.set_model(str(payload["model"]))
         if payload.get("recalibrate_bg"):
             self.engine.recalibrate_background()
             self.led.flash("cyan", duration=0.20)
-            self.buzzer.play("toggle")
         if "led" in payload:
             color = str(payload["led"]).lower()
             if color == "auto":
@@ -366,11 +364,13 @@ class CoralboardDemoApp:
                 hold = float(payload.get("hold_seconds", 15.0))
                 self.led.set_manual_color(color, hold_seconds=hold)
         if payload.get("toggle_mute"):
-            muted = self.buzzer.toggle_mute()
-            if not muted:
-                self.buzzer.play("toggle", force_unmuted=True)
+            self.buzzer.toggle_mute()
         if "muted" in payload:
             self.buzzer.set_muted(bool(payload["muted"]))
+        if payload.get("toggle_gesture_beep"):
+            self._gesture_beep_enabled = not self._gesture_beep_enabled
+        if "gesture_beep" in payload:
+            self._gesture_beep_enabled = bool(payload["gesture_beep"])
         if payload.get("trigger_wake"):
             self.voice.trigger_wake("dashboard")
         if payload.get("test_utterance"):
