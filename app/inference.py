@@ -125,18 +125,22 @@ class TorqVisionEngine:
             for b in ("npu", "cpu")
         }
 
-        # Temporal smoothing for gesture stability (10-frame probability average, ~150ms)
-        self._gesture_prob_window: deque = deque(maxlen=10)
-        # Adaptive background model for no-hand rejection (eliminates false triggers on static room/ceiling)
+        # Temporal smoothing for gesture stability (6-frame probability average, ~180ms)
+        self._gesture_prob_window: deque = deque(maxlen=6)
+        # Adaptive background model for no-hand rejection + auto re-anchor when board moves
         self._bg_gray: Optional[np.ndarray] = None
+        self._prev_gray: Optional[np.ndarray] = None
         self._bg_warmup_frames = 0
+        self._static_bg_frames = 0
 
         self._preload_all()
 
     def recalibrate_background(self) -> None:
         with self._lock:
             self._bg_gray = None
+            self._prev_gray = None
             self._bg_warmup_frames = 0
+            self._static_bg_frames = 0
             self._gesture_prob_window.clear()
 
     def _preload_all(self) -> None:
@@ -220,10 +224,11 @@ class TorqVisionEngine:
             # Backlit hand silhouette fallback (works cleanly against bright overhead ceiling lights)
             mask = (fg_mask_120.astype(np.uint8)) * 255
 
-        # Clean stray specks while keeping inter-finger gaps sharp
-        kernel = np.ones((3, 3), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        # Clean stray specks and close palm holes while keeping inter-finger gaps sharp
+        k_open = np.ones((3, 3), np.uint8)
+        k_close = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
@@ -231,8 +236,16 @@ class TorqVisionEngine:
 
         cnt = max(contours, key=cv2.contourArea)
         area = float(cv2.contourArea(cnt))
-        if area < 360.0:  # < ~2.5% of 120x120 ROI
+        if area < 420.0 or area > (g_size * g_size * 0.78):
             return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), 0, 0.0, None
+
+        # Fill interior holes so skin highlights/shadows inside the palm never distort solidity/valleys
+        filled = np.zeros_like(mask)
+        cv2.drawContours(filled, [cnt], -1, 255, thickness=cv2.FILLED)
+        contours2, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours2:
+            cnt = max(contours2, key=cv2.contourArea)
+            area = float(cv2.contourArea(cnt))
 
         hull_pts = cv2.convexHull(cnt)
         hull_area = float(cv2.contourArea(hull_pts))
@@ -371,12 +384,15 @@ class TorqVisionEngine:
         uv_sub = uv_plane[y1 // 2 : y2 // 2 : 2, x1 // 2 : x2 // 2 : 2]
         cb_sub = uv_sub[:, :, 0]
         cr_sub = uv_sub[:, :, 1]
-        # Generous indoor/backlit skin range
-        skin_mask = (y_sub >= 22) & (cr_sub >= 126) & (cr_sub <= 180) & (cb_sub >= 72) & (cb_sub <= 132)
+        # Exclude clipped white ceiling (y>235) and deep black objects (y<28) from skin mask
+        skin_mask = (y_sub >= 28) & (y_sub <= 235) & (cr_sub >= 130) & (cr_sub <= 178) & (cb_sub >= 74) & (cb_sub <= 128)
 
         # Adaptive 84x84 grayscale background diff for foreground hand/object presence
         gray_roi = nv12[y1:y2, x1:x2]
         small_gray = cv2.resize(gray_roi, (84, 84), interpolation=cv2.INTER_AREA).astype(np.float32)
+        frame_motion = float(np.abs(small_gray - self._prev_gray).mean()) if self._prev_gray is not None else 0.0
+        self._prev_gray = small_gray.copy()
+
         if self._bg_gray is None or self._bg_warmup_frames < 15:
             if self._bg_gray is None:
                 self._bg_gray = small_gray.copy()
@@ -395,14 +411,28 @@ class TorqVisionEngine:
             fg_skin_ratio = float(fg_skin_mask.mean())
 
         skin_ratio = fg_skin_ratio
-        # Global lighting/AE step (>80% of entire frame changed) -> quickly re-anchor background
-        if fg_ratio > 0.80 and self._bg_gray is not None:
-            self._bg_gray = 0.55 * self._bg_gray + 0.45 * small_gray
+
+        # Auto re-anchor background if the board was moved/rotated (static scene for ~2s with high non-hand fg)
+        if fg_ratio > 0.78 and self._bg_gray is not None:
+            self._bg_gray = 0.50 * self._bg_gray + 0.50 * small_gray
+            self._static_bg_frames = 0
             hand_present = False
+        elif fg_ratio > 0.14 and fg_skin_ratio < 0.07 and frame_motion < 3.2:
+            self._static_bg_frames += 1
+            if self._static_bg_frames >= 60 and self._bg_gray is not None:
+                # Board was moved to a new static angle -> cleanly adopt new ceiling/room background!
+                self._bg_gray = small_gray.copy()
+                self._static_bg_frames = 0
+                fg_ratio = 0.0
+                fg_skin_ratio = 0.0
+                skin_ratio = 0.0
+                hand_present = False
+            else:
+                hand_present = (fg_skin_ratio >= 0.030) or (0.09 <= fg_ratio <= 0.68)
         else:
-            # Responsive detection for BOTH front-lit bare hands AND backlit hands against bright ceilings!
-            hand_present = (fg_skin_ratio >= 0.025) or (0.09 <= fg_ratio <= 0.78)
-            # Only adapt background very slowly when frame is genuinely empty so a stationary hand is NEVER erased
+            self._static_bg_frames = 0
+            # Responsive detection for BOTH front-lit bare hands AND backlit hands against bright ceilings
+            hand_present = (fg_skin_ratio >= 0.030) or (0.09 <= fg_ratio <= 0.68)
             if not hand_present and fg_ratio < 0.06 and self._bg_gray is not None:
                 self._bg_gray = 0.992 * self._bg_gray + 0.008 * small_gray
 
@@ -451,31 +481,41 @@ class TorqVisionEngine:
                 geo_probs, valleys, solidity, landmarks = self._analyze_hand_geometry(
                     fg_mask_120, fg_skin_mask, fg_skin_ratio, (x1, y1, x2, y2), width, height
                 )
-                # Fuse Torq NPU LiteRT CNN output (25%) + hand silhouette geometry (75%)
-                if geo_probs[3] > 0.5:
-                    fused = cnn_probs
+                if landmarks is None or geo_probs[3] > 0.5:
+                    # No valid hand contour -> stay clean in Waiting state instead of noisy CNN guesses
+                    self._gesture_prob_window.clear()
+                    label = "_unknown_"
+                    conf = 0.0
+                    display_label = "Waiting for hand"
+                    top_k = [
+                        ("_unknown_", 1.0),
+                        ("rock", 0.0),
+                        ("paper", 0.0),
+                        ("scissor", 0.0),
+                    ]
                 else:
+                    # Fuse Torq NPU LiteRT CNN output (25%) + filled hand silhouette geometry (75%)
                     fused = 0.25 * cnn_probs + 0.75 * geo_probs
                     s = float(fused.sum())
                     if s > 1e-6:
                         fused = fused / s
 
-                self._gesture_prob_window.append(fused)
-                avg_probs = np.mean(np.stack(self._gesture_prob_window, axis=0), axis=0)
-                top_idx = int(np.argmax(avg_probs))
-                top_conf = float(avg_probs[top_idx])
-                if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.48:
-                    label = GESTURE_CLASSES[top_idx]
-                    conf = top_conf
-                    detected = True
-                else:
-                    label = "_unknown_"
-                    conf = float(avg_probs[3])
-                display_label = GESTURE_DISPLAY[label]
-                top_k = [
-                    (GESTURE_CLASSES[i], round(float(avg_probs[i]), 4))
-                    for i in np.argsort(avg_probs)[::-1]
-                ]
+                    self._gesture_prob_window.append(fused)
+                    avg_probs = np.mean(np.stack(self._gesture_prob_window, axis=0), axis=0)
+                    top_idx = int(np.argmax(avg_probs))
+                    top_conf = float(avg_probs[top_idx])
+                    if GESTURE_CLASSES[top_idx] != "_unknown_" and top_conf >= 0.48:
+                        label = GESTURE_CLASSES[top_idx]
+                        conf = top_conf
+                        detected = True
+                    else:
+                        label = "_unknown_"
+                        conf = float(avg_probs[3])
+                    display_label = GESTURE_DISPLAY[label]
+                    top_k = [
+                        (GESTURE_CLASSES[i], round(float(avg_probs[i]), 4))
+                        for i in np.argsort(avg_probs)[::-1]
+                    ]
         else:
             scores = (np.squeeze(out).astype(np.float32) + 128.0) / 256.0
             top_indices = np.argsort(scores)[::-1][:5]

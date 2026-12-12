@@ -71,8 +71,8 @@ class OV5647Camera:
         # OV5647 software auto-exposure state (Astra SDK v2.5.0 manual exposure mode)
         self._subdev = _find_ov5647_subdev()
         self._vblank = 520  # ~34 fps, unlocks exposure up to 996 (vs 500 at 60 fps)
-        self._exposure = 900
-        self._gain = 140
+        self._exposure = 720
+        self._gain = 92
         self._last_ae_ts = 0.0
         self._ae_busy = False
 
@@ -112,29 +112,29 @@ class OV5647Camera:
             return
         self._last_ae_ts = now
 
-        # Fast subsampled center luminance estimate (<0.05 ms)
+        # Fast subsampled center luminance + highlight clipping check (<0.08 ms)
         y_center = nv12[self.height // 6 : (self.height * 5) // 6 : 8, self.width // 6 : (self.width * 5) // 6 : 8]
         mean_y = float(y_center.mean())
-        # Target pleasant indoor brightness around 112 (deadband 92..136)
-        if 92.0 <= mean_y <= 136.0:
-            return
+        clipped_ratio = float((y_center >= 240).mean())
 
         new_exp = self._exposure
         new_gain = self._gain
-        if mean_y < 92.0:
-            # Too dark -> raise exposure first, then analogue gain
-            step_scale = min(1.55, max(1.12, 112.0 / max(mean_y, 12.0)))
-            if new_exp < 980:
-                new_exp = min(980, int(new_exp * step_scale))
-            else:
-                new_gain = min(400, int(max(new_gain + 20, new_gain * step_scale)))
-        else:
-            # Too bright -> reduce gain first, then exposure
-            step_scale = max(0.65, min(0.90, 112.0 / max(mean_y, 1.0)))
+        if clipped_ratio > 0.22 or mean_y > 142.0:
+            # Highlights clipping or too bright -> step down gain first, then exposure
+            step_scale = 0.72 if clipped_ratio > 0.35 else 0.82
             if new_gain > 32:
                 new_gain = max(32, int(new_gain * step_scale))
             else:
                 new_exp = max(120, int(new_exp * step_scale))
+        elif mean_y < 88.0 and clipped_ratio < 0.12:
+            # Too dark (without blowing out highlights) -> raise exposure first, then moderate gain (max 180)
+            step_scale = min(1.40, max(1.12, 108.0 / max(mean_y, 16.0)))
+            if new_exp < 960:
+                new_exp = min(960, int(new_exp * step_scale))
+            else:
+                new_gain = min(180, int(max(new_gain + 12, new_gain * step_scale)))
+        else:
+            return
 
         if new_exp == self._exposure and new_gain == self._gain:
             return

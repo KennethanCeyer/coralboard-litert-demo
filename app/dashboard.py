@@ -981,6 +981,7 @@ let pollTimer = null;
 let currentInterval = 260;
 let pollInFlight = false;
 let wasOffline = false;
+let lastSessionId = null;
 let failStreak = 0;
 let streamRetryTimer = null;
 
@@ -1329,11 +1330,12 @@ async function poll() {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const s = await r.json();
 
-    // Auto-heal MJPEG camera stream immediately when USB reconnects or board finishes rebooting
-    if (wasOffline) {
+    // Auto-heal MJPEG camera stream whenever USB reconnects OR coral-demo.service restarts!
+    if (wasOffline || (lastSessionId && s.session_id && s.session_id !== lastSessionId)) {
       wasOffline = false;
       reloadStream();
     }
+    if (s.session_id) lastSessionId = s.session_id;
     failStreak = 0;
     document.getElementById('lbl-conn').textContent = 'Connected';
     document.getElementById('dot-conn').className = 'dot green';

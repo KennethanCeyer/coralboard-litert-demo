@@ -66,6 +66,7 @@ class CoralboardDemoApp:
         self._last_gesture = "_unknown_"
         self._cand_gesture = "_unknown_"
         self._cand_streak = 0
+        self._session_id = f"{int(time.time())}-{os.getpid()}"
         self._boot_ts = time.monotonic()
         self._last_gesture_beep_ts = 0.0
         self._gesture_beep_enabled = False  # Silent vision by default (prevents noisy buzzer spam)
@@ -324,6 +325,7 @@ class CoralboardDemoApp:
             }
 
         return {
+            "session_id": self._session_id,
             "model": model_key,
             "model_spec": MODEL_SPECS[model_key],
             "backend": backend,
