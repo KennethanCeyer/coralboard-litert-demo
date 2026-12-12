@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Live Debug Info Web Dashboard & REST API for Coralboard LiteRT / Torq Demo.
+"""Live Telemetry Web Dashboard & REST API for Coralboard SL2619 LiteRT / Torq Demo.
 
 Zero third-party web framework dependencies (uses Python stdlib ThreadingHTTPServer).
-Accessible on PC via: adb forward tcp:8080 tcp:8080 -> http://localhost:8080
+Accessible on host via:
+- macOS USB-C NCM: ssh -N -L 8090:127.0.0.1:8090 root@fe80::...%en8 -> http://127.0.0.1:8090
+- Linux / WSL2 ADB: adb forward tcp:8090 tcp:8090 -> http://127.0.0.1:8090
 """
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from http import HTTPStatus
@@ -15,245 +18,1225 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
 DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Coralboard LiteRT on Torq NPU — Live Debug Dashboard</title>
+<title>Coralboard SL2619 · LiteRT on Torq NPU</title>
 <style>
   :root {
-    --bg: #0b1020; --card: #131a2e; --border: #243052;
-    --text: #e6ecf8; --muted: #8ea0c7;
-    --green: #22c55e; --red: #ef4444; --blue: #3b82f6;
-    --amber: #f59e0b; --cyan: #06b6d4; --purple: #a855f7;
+    --bg: #ffffff;
+    --surface: #f8f9fa;
+    --surface-hover: #f1f3f4;
+    --blue: #1a73e8;
+    --blue-dark: #1557b0;
+    --blue-soft: #e8f0fe;
+    --blue-mid: #669df6;
+    --ink: #202124;
+    --ink-2: #5f6368;
+    --ink-3: #80868b;
+    --hairline: #eceff1;
+    --green: #1e8e3e;
+    --green-soft: #e6f4ea;
+    --red: #d93025;
+    --red-soft: #fce8e6;
+    --amber: #e37400;
+    --amber-soft: #fef7e0;
   }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 16px; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
-  h1 { font-size: 20px; font-weight: 700; }
-  .subtitle { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1a2442; border: 1px solid var(--border); }
-  .pill.npu { background: rgba(34,197,94,0.16); border-color: var(--green); color: #86efac; }
-  .pill.cpu { background: rgba(245,158,11,0.16); border-color: var(--amber); color: #fde68a; }
-  .pill.pass { background: rgba(34,197,94,0.18); border-color: var(--green); color: #86efac; }
-  .pill.fail { background: rgba(239,68,68,0.18); border-color: var(--red); color: #fca5a5; }
-  .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
-  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
-  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
-  .video-wrap { position: relative; border-radius: 8px; overflow: hidden; background: #000; aspect-ratio: 4/3; }
-  .video-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  button { cursor: pointer; background: #1d2846; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; transition: 0.15s; }
-  button:hover { background: #293861; }
-  button.active { background: var(--blue); border-color: #60a5fa; color: #fff; }
-  button.danger { background: rgba(239,68,68,0.2); border-color: var(--red); color: #fca5a5; }
-  .stack { display: flex; flex-direction: column; gap: 14px; }
-  .big-val { font-size: 28px; font-weight: 800; line-height: 1.1; }
-  .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
-  .kpi { background: #0e1529; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-  .kpi .k { font-size: 11px; color: var(--muted); }
-  .kpi .v { font-size: 18px; font-weight: 700; margin-top: 2px; }
-  .bar-wrap { position: relative; height: 24px; background: #0a0f1f; border-radius: 6px; border: 1px solid var(--border); overflow: hidden; display: flex; }
-  .seg { height: 100%; transition: width 0.12s linear; }
-  .seg.cap { background: var(--cyan); }
-  .seg.pre { background: var(--blue); }
-  .seg.inf { background: var(--green); }
-  .seg.inf.slow { background: var(--red); }
-  .seg.post { background: var(--purple); }
-  .budget-line { position: absolute; top: 0; bottom: 0; width: 2px; background: #f43f5e; z-index: 3; }
-  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 8px; }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { padding: 7px 8px; border-bottom: 1px solid #1e2947; text-align: left; }
-  th { color: var(--muted); font-weight: 600; }
-  .led-orb { width: 28px; height: 28px; border-radius: 50%; border: 2px solid #475569; display: inline-block; vertical-align: middle; transition: 0.15s; }
-  .vu-track { height: 10px; background: #0a0f1f; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); flex: 1; }
-  .vu-fill { height: 100%; background: linear-gradient(90deg, #22c55e, #f59e0b, #ef4444); width: 0%; transition: width 0.08s linear; }
-  .row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 12px; }
-  .probs { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-  .prob-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-  .prob-label { width: 115px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .prob-track { flex: 1; height: 8px; background: #0a0f1f; border-radius: 4px; overflow: hidden; }
-  .prob-fill { height: 100%; background: var(--blue); }
-  .flow { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #cbd5e1; background: #0a0f1f; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); line-height: 1.5; }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Google Sans", "Product Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.45;
+  }
+
+  .wrap {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 24px 32px 48px;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 24px;
+    margin-bottom: 28px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .brand-logo {
+    height: 44px;
+    width: auto;
+    object-fit: contain;
+    filter: drop-shadow(0 2px 6px rgba(32, 33, 36, 0.12));
+  }
+
+  .brand h1 {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .brand .sub {
+    font-size: 13px;
+    color: var(--ink-2);
+    margin-top: 1px;
+  }
+
+  .status-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 20px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  .status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--blue);
+    display: inline-block;
+  }
+  .dot.green { background: var(--green); }
+  .dot.amber { background: var(--amber); }
+  .dot.red { background: var(--red); }
+
+  /* Two-column editorial grid */
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+    gap: 44px;
+    align-items: start;
+  }
+
+  .secondary-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+    gap: 44px;
+    margin-top: 44px;
+    align-items: start;
+  }
+
+  @media (max-width: 980px) {
+    .wrap { padding: 18px 18px 36px; }
+    .main-grid, .secondary-grid { grid-template-columns: 1fr; gap: 32px; }
+  }
+
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .section-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--ink-2);
+  }
+
+  .section-meta {
+    font-size: 12px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Camera Vision */
+  .video-frame {
+    position: relative;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #111318;
+    aspect-ratio: 4 / 3;
+  }
+
+  .video-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .video-tag {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: rgba(255, 255, 255, 0.92);
+    backdrop-filter: blur(8px);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .control-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    background: var(--surface);
+    padding: 3px;
+    border-radius: 999px;
+    gap: 2px;
+  }
+
+  button {
+    font-family: inherit;
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 13px;
+    border-radius: 999px;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+
+  button:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+
+  button.active {
+    background: var(--blue);
+    color: #ffffff;
+  }
+
+  button.active:hover {
+    background: var(--blue-dark);
+    color: #ffffff;
+  }
+
+  button.subtle {
+    background: var(--surface);
+    color: var(--ink-2);
+  }
+
+  button.subtle:hover {
+    background: var(--blue-soft);
+    color: var(--blue);
+  }
+
+  button.danger-soft {
+    background: var(--red-soft);
+    color: var(--red);
+  }
+
+  /* Inline Detection Readout (no box) */
+  .prediction-block {
+    margin-top: 20px;
+  }
+
+  .prediction-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .pred-label {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .pred-conf {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--blue);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pred-sub {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .probs {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 12px;
+  }
+
+  .prob-row {
+    display: grid;
+    grid-template-columns: 96px 1fr 48px;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .prob-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .prob-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-hover);
+    overflow: hidden;
+  }
+
+  .prob-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--blue);
+    transition: width 0.14s linear;
+  }
+
+  .prob-val {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  /* Headline Metrics (borderless) */
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+
+  .metric .label {
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+
+  .metric .value {
+    font-size: 26px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+  }
+
+  .metric .value.accent {
+    color: var(--blue);
+  }
+
+  .metric .unit {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-3);
+    margin-left: 2px;
+  }
+
+  /* Range Chart */
+  .chart-surface {
+    position: relative;
+    background: var(--surface);
+    border-radius: 16px;
+    padding: 16px 16px 12px;
+  }
+
+  .chart-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .chart-legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    margin-right: 5px;
+    vertical-align: -1px;
+  }
+
+  .chart-wrap {
+    position: relative;
+    height: 220px;
+    width: 100%;
+  }
+
+  #range-chart {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .chart-tooltip {
+    position: absolute;
+    pointer-events: none;
+    display: none;
+    background: rgba(255, 255, 255, 0.96);
+    color: var(--ink);
+    padding: 8px 11px;
+    border-radius: 10px;
+    box-shadow: 0 6px 20px rgba(32, 33, 36, 0.14);
+    font-size: 11.5px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+    z-index: 5;
+    min-width: 164px;
+  }
+
+  /* Stage Breakdown Bar */
+  .stage-wrap {
+    margin-top: 16px;
+  }
+
+  .stage-bar {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--surface-hover);
+    overflow: hidden;
+    display: flex;
+  }
+
+  .stage-seg {
+    height: 100%;
+    transition: width 0.14s linear;
+  }
+
+  .stage-cap { background: #a8c7fa; }
+  .stage-pre { background: #669df6; }
+  .stage-inf { background: #1a73e8; }
+  .stage-inf.slow { background: var(--red); }
+  .stage-post { background: #174ea6; }
+
+  .stage-labels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Compact Comparison Table (minimal hairlines) */
+  table.clean-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 22px;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  table.clean-table th {
+    text-align: left;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-3);
+    padding: 6px 0 8px;
+  }
+
+  table.clean-table td {
+    padding: 9px 0;
+    border-top: 1px solid var(--hairline);
+    color: var(--ink);
+  }
+
+  table.clean-table tr.active-row td:first-child {
+    color: var(--blue);
+    font-weight: 600;
+  }
+
+  .num-blue { color: var(--blue); font-weight: 600; }
+  .num-muted { color: var(--ink-2); }
+  .tag-pass { color: var(--green); font-weight: 600; font-size: 12px; }
+  .tag-over { color: var(--red); font-weight: 600; font-size: 12px; }
+
+  /* Live LLM Token Stream */
+  .llm-surface {
+    background: var(--surface);
+    border-radius: 16px;
+    padding: 18px 20px;
+  }
+
+  .llm-stats {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 12px;
+  }
+
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ink-3);
+    display: inline-block;
+    margin-right: 6px;
+  }
+
+  .pulse-dot.ready { background: var(--green); }
+  .pulse-dot.live {
+    background: var(--blue);
+    animation: pulseBlue 1s infinite;
+  }
+
+  @keyframes pulseBlue {
+    0% { box-shadow: 0 0 0 0 rgba(26, 115, 232, 0.55); }
+    70% { box-shadow: 0 0 0 8px rgba(26, 115, 232, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(26, 115, 232, 0); }
+  }
+
+  .llm-prompt-echo {
+    font-size: 12.5px;
+    color: var(--ink-3);
+    margin-bottom: 8px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .llm-output {
+    min-height: 76px;
+    font-size: 15.5px;
+    line-height: 1.6;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .llm-output.placeholder {
+    color: var(--ink-3);
+    font-size: 14px;
+  }
+
+  .caret {
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    background: var(--blue);
+    vertical-align: -2px;
+    margin-left: 2px;
+    animation: blink 0.8s steps(2, start) infinite;
+  }
+
+  @keyframes blink {
+    to { opacity: 0; }
+  }
+
+  .token-tape {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 12px;
+    min-height: 22px;
+  }
+
+  .tok-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--blue-dark);
+    background: var(--blue-soft);
+    padding: 2px 6px;
+    border-radius: 5px;
+    animation: tokIn 0.18s ease-out;
+  }
+
+  @keyframes tokIn {
+    from { opacity: 0; transform: translateY(2px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .prompt-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+    background: #ffffff;
+    border-radius: 999px;
+    padding: 4px 4px 4px 16px;
+    box-shadow: 0 1px 4px rgba(32, 33, 36, 0.08), inset 0 0 0 1px #e0e3e7;
+  }
+
+  .prompt-form:focus-within {
+    box-shadow: 0 2px 8px rgba(26, 115, 232, 0.16), inset 0 0 0 1.5px var(--blue);
+  }
+
+  .prompt-form input {
+    flex: 1;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-family: inherit;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+
+  .prompt-form input::placeholder {
+    color: var(--ink-3);
+  }
+
+  .quick-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+  }
+
+  .quick-chips button {
+    font-size: 12px;
+    padding: 5px 11px;
+    background: var(--surface);
+    color: var(--ink-2);
+  }
+
+  .quick-chips button:hover {
+    background: var(--blue-soft);
+    color: var(--blue);
+  }
+
+  /* Voice & Sensor HAT */
+  .voice-summary {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .voice-utterance {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .voice-answer {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--blue);
+    white-space: nowrap;
+  }
+
+  .vu-row {
+    display: grid;
+    grid-template-columns: 44px 1fr 56px;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink-2);
+    margin-bottom: 7px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vu-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-hover);
+    overflow: hidden;
+  }
+
+  .vu-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--blue);
+    width: 0%;
+    transition: width 0.08s linear;
+  }
+
+  .hat-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 18px;
+  }
+
+  .hat-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-3);
+    min-width: 64px;
+  }
+
+  .led-swatches {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .led-dot-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .led-dot-btn:hover {
+    transform: scale(1.14);
+  }
+
+  .led-dot-btn.selected {
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px var(--blue);
+  }
+
+  .foot-note {
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <h1>Coralboard SL2619 — Edge Device Serving on LiteRT</h1>
-    <div class="subtitle">Synaptics Torq T1 / Coral NPU + OV5647 CSI Camera + Grinn Sensor HAT Live Telemetry</div>
-  </div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <span id="badge-backend" class="pill npu">Backend: TORQ NPU</span>
-    <span id="badge-budget" class="pill pass">33.3ms Budget: PASS</span>
-    <span id="badge-fps" class="pill">FPS: --</span>
-  </div>
-</header>
-
-<div class="grid">
-  <div class="stack">
-    <div class="card">
-      <h2>
-        <span>OV5647 Camera Live Vision</span>
-        <span id="cam-fps" style="color:#94a3b8;">CAM: -- fps</span>
-      </h2>
-      <div class="video-wrap">
-        <img id="stream" src="/stream.mjpg" alt="OV5647 Live Stream">
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <img class="brand-logo" src="/assets/coralboard.png" alt="Coralboard SL2619" onerror="this.style.display='none'">
+      <div>
+        <h1>Coralboard SL2619</h1>
+        <div class="sub">LiteRT on Synaptics Torq NPU · SenseVoice STT · Gemma 3 270M</div>
       </div>
-      <div class="controls">
-        <button id="btn-npu" onclick="ctrl({backend:'npu'})">Torq NPU (torq)</button>
-        <button id="btn-cpu" onclick="ctrl({backend:'cpu'})">Cortex-A55 CPU (local-task)</button>
-        <button id="btn-gesture" onclick="ctrl({model:'gesture'})">Gesture Detection (Slide 17)</button>
-        <button id="btn-mobilenet" onclick="ctrl({model:'mobilenet'})">MobileNetV2 224x224 (Slide 13)</button>
-        <button onclick="ctrl({recalibrate_bg:true})">Recalibrate BG</button>
+    </div>
+    <div class="status-strip">
+      <span class="status-item"><i id="dot-backend" class="dot"></i><span id="lbl-backend">Torq NPU</span></span>
+      <span class="status-item"><i id="dot-budget" class="dot green"></i><span id="lbl-budget">33.3 ms pass</span></span>
+      <span class="status-item" id="lbl-fps">-- fps</span>
+      <span class="status-item"><i id="dot-voice" class="dot"></i><span id="lbl-voice">Voice loading</span></span>
+    </div>
+  </header>
+
+  <section class="main-grid">
+    <!-- Left: Live Camera & Vision Output -->
+    <div>
+      <div class="section-head">
+        <span class="section-title">OV5647 Vision Feed</span>
+        <span class="section-meta" id="cam-fps">CAM -- fps · NV12</span>
+      </div>
+
+      <div class="video-frame">
+        <img id="stream" src="/stream.mjpg" alt="OV5647 Live Feed">
+        <span class="video-tag" id="video-tag">Torq NPU · -- ms</span>
+      </div>
+
+      <div class="control-bar">
+        <div class="seg-group" role="group" aria-label="Backend">
+          <button id="btn-npu" class="active" onclick="ctrl({backend:'npu'})">Torq NPU</button>
+          <button id="btn-cpu" onclick="ctrl({backend:'cpu'})">Cortex-A55 CPU</button>
+        </div>
+        <div class="seg-group" role="group" aria-label="Vision Model">
+          <button id="btn-gesture" class="active" onclick="ctrl({model:'gesture'})">Gesture</button>
+          <button id="btn-mobilenet" onclick="ctrl({model:'mobilenet'})">MobileNetV2</button>
+        </div>
+        <button class="subtle" onclick="ctrl({recalibrate_bg:true})">Recalibrate BG</button>
+      </div>
+
+      <div class="prediction-block">
+        <div class="prediction-top">
+          <div id="pred-label" class="pred-label">Starting…</div>
+          <div id="pred-conf" class="pred-conf">--%</div>
+        </div>
+        <div id="gate-info" class="pred-sub">Waiting for camera frames…</div>
+        <div id="probs" class="probs"></div>
       </div>
     </div>
 
-    <div class="card">
-      <h2><span>Detection Result</span><span id="model-name" style="color:#cbd5e1;">--</span></h2>
-      <div style="display:flex; justify-content:space-between; align-items:baseline;">
-        <div id="pred-label" class="big-val">--</div>
-        <div id="pred-conf" style="font-size:16px; color:var(--cyan); font-weight:700;">--%</div>
+    <!-- Right: Time-Series Performance Range Chart & Latency -->
+    <div>
+      <div class="section-head">
+        <span class="section-title">Performance Telemetry</span>
+        <span class="section-meta" id="model-spec-meta">rps_int8_npu.vmfb</span>
       </div>
-      <div id="gate-info" style="font-size:11px; color:var(--muted); margin-top:4px;">Presence Gate: --</div>
-      <div id="probs" class="probs"></div>
-    </div>
-  </div>
 
-  <div class="stack">
-    <div class="card">
-      <h2>
-        <span>Real-Time Latency Breakdown (30 fps = 33.3 ms Budget)</span>
-        <span id="total-ms" style="font-size:14px; font-weight:700; color:#fff;">-- ms</span>
-      </h2>
-      <div class="kpi-row">
-        <div class="kpi"><div class="k">Capture</div><div class="v" id="k-cap">--</div></div>
-        <div class="kpi"><div class="k">Preprocess</div><div class="v" id="k-pre">--</div></div>
-        <div class="kpi"><div class="k">Inference</div><div class="v" id="k-inf">--</div></div>
-        <div class="kpi"><div class="k">Postprocess</div><div class="v" id="k-post">--</div></div>
+      <div class="metrics-row">
+        <div class="metric">
+          <div class="label">Inference</div>
+          <div class="value accent"><span id="m-inf">--</span><span class="unit">ms</span></div>
+        </div>
+        <div class="metric">
+          <div class="label">Total Frame</div>
+          <div class="value"><span id="m-tot">--</span><span class="unit">ms</span></div>
+        </div>
+        <div class="metric">
+          <div class="label">Loop Rate</div>
+          <div class="value"><span id="m-fps">--</span><span class="unit">fps</span></div>
+        </div>
+        <div class="metric">
+          <div class="label">NPU Speedup</div>
+          <div class="value accent"><span id="m-speedup">--</span><span class="unit">x</span></div>
+        </div>
       </div>
-      <div class="bar-wrap" id="bar-wrap">
-        <div id="seg-cap" class="seg cap"></div>
-        <div id="seg-pre" class="seg pre"></div>
-        <div id="seg-inf" class="seg inf"></div>
-        <div id="seg-post" class="seg post"></div>
-        <div id="budget-line" class="budget-line" title="33.3 ms (30 fps) Target"></div>
-      </div>
-      <div class="legend">
-        <span><i class="dot" style="background:var(--cyan)"></i>Capture</span>
-        <span><i class="dot" style="background:var(--blue)"></i>Preprocess</span>
-        <span><i class="dot" style="background:var(--green)"></i>Inference</span>
-        <span><i class="dot" style="background:var(--purple)"></i>Postprocess</span>
-        <span style="margin-left:auto; color:#fda4af;">Red line = 33.3 ms target</span>
-      </div>
-    </div>
 
-    <div class="card">
-      <h2><span>NPU vs CPU Live Benchmark (Compiled via LiteRT -> TOSA -> Torq)</span></h2>
-      <table>
+      <div class="chart-surface">
+        <div class="chart-toolbar">
+          <div class="chart-legend">
+            <span><i class="swatch" style="background:rgba(26,115,232,0.22)"></i>Min–Max Range</span>
+            <span><i class="swatch" style="background:#1a73e8"></i>Inference Avg</span>
+            <span><i class="swatch" style="background:#669df6"></i>Total Avg</span>
+            <span><i class="swatch" style="background:#d93025; height:2px; vertical-align:3px;"></i>33.3 ms Budget</span>
+          </div>
+          <div class="seg-group">
+            <button id="cm-both" class="active" onclick="setChartMode('both')">Both</button>
+            <button id="cm-inf" onclick="setChartMode('inf')">Inference</button>
+            <button id="cm-tot" onclick="setChartMode('tot')">Total</button>
+          </div>
+        </div>
+        <div class="chart-wrap" id="chart-wrap">
+          <canvas id="range-chart"></canvas>
+          <div id="chart-tooltip" class="chart-tooltip"></div>
+        </div>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="stage-bar">
+          <div id="seg-cap" class="stage-seg stage-cap"></div>
+          <div id="seg-pre" class="stage-seg stage-pre"></div>
+          <div id="seg-inf" class="stage-seg stage-inf"></div>
+          <div id="seg-post" class="stage-seg stage-post"></div>
+        </div>
+        <div class="stage-labels">
+          <span>Capture <strong id="k-cap">--</strong></span>
+          <span>Preprocess <strong id="k-pre">--</strong></span>
+          <span>Inference <strong id="k-inf">--</strong></span>
+          <span>Post <strong id="k-post">--</strong></span>
+        </div>
+      </div>
+
+      <table class="clean-table">
         <thead>
-          <tr><th>Model</th><th>Torq NPU</th><th>Cortex-A55 CPU</th><th>Speedup</th><th>33.3ms (NPU)</th></tr>
+          <tr>
+            <th>Model</th>
+            <th>Torq NPU</th>
+            <th>A55 CPU</th>
+            <th>Speedup</th>
+            <th>30 fps</th>
+          </tr>
         </thead>
         <tbody id="bench-body"></tbody>
       </table>
-      <div class="flow" id="pipeline-flow" style="margin-top:10px;">
-        LiteRT (.tflite INT8) -> TOSA MLIR -> Torq Compiler (.vmfb) -> Torq / IREE Runtime
+    </div>
+  </section>
+
+  <section class="secondary-grid">
+    <!-- Left: Real-Time Gemma 3 270M Token Generation -->
+    <div>
+      <div class="section-head">
+        <span class="section-title">Gemma 3 270M · Live Token Generation</span>
+        <div class="seg-group">
+          <button id="lm-stream" class="active" onclick="setLlmInputMode('stream')">Free Stream</button>
+          <button id="lm-router" onclick="setLlmInputMode('router')">Voice Router</button>
+        </div>
+      </div>
+
+      <div class="llm-surface">
+        <div class="llm-stats">
+          <span><i id="llm-pulse" class="pulse-dot"></i><strong id="llm-status-txt">Loading</strong></span>
+          <span>Tokens <strong id="llm-tok-cnt">0</strong></span>
+          <span>Speed <strong id="llm-tok-s">-- tok/s</strong></span>
+          <span>TTFT <strong id="llm-ttft">-- ms</strong></span>
+          <span id="llm-elapsed" style="margin-left:auto; color:var(--ink-3);">--</span>
+        </div>
+
+        <div id="llm-prompt-echo" class="llm-prompt-echo">Say "Hey Coral" or enter a prompt below to stream tokens live from llama-server.</div>
+        <div id="llm-output" class="llm-output placeholder">Waiting for generation…</div>
+        <div id="token-tape" class="token-tape"></div>
+
+        <form class="prompt-form" onsubmit="submitPrompt(event)">
+          <input id="prompt-input" type="text" placeholder="Ask Gemma 3 270M to watch live token generation…" autocomplete="off">
+          <button id="btn-send" type="submit" class="active">Run</button>
+        </form>
+
+        <div class="quick-chips">
+          <button type="button" onclick="runQuick('stream', 'Explain Edge AI in one clear sentence.')">Explain Edge AI</button>
+          <button type="button" onclick="runQuick('stream', '코랄보드 엣지 AI의 장점 3가지를 짧게 알려줘.')">코랄보드 장점</button>
+          <button type="button" onclick="runQuick('router', '이 더하기 삼은 몇이야?')">Router: 2+3</button>
+          <button type="button" onclick="runQuick('router', '오늘 기분 정말 좋다')">Router: 긍정 감성</button>
+        </div>
       </div>
     </div>
 
-    <div class="card">
-      <h2><span>Coral Dev Kit Sensor HAT — Live Hardware I/O</span></h2>
-      <div class="row">
-        <span id="led-orb" class="led-orb"></span>
-        <div>
-          <div style="font-weight:700;">RGB Status LED: <span id="led-text">off</span></div>
-          <div style="font-size:11px; color:var(--muted);" id="led-bits">R=0 G=0 B=0 | Board NPU LED=0</div>
-        </div>
-      </div>
-      <div class="controls" style="margin-top:4px; margin-bottom:12px;">
-        <button onclick="ctrl({led:'auto'})">Auto</button>
-        <button onclick="ctrl({led:'red'})">Red</button>
-        <button onclick="ctrl({led:'green'})">Green</button>
-        <button onclick="ctrl({led:'blue'})">Blue</button>
-        <button onclick="ctrl({led:'yellow'})">Yellow</button>
-        <button onclick="ctrl({led:'cyan'})">Cyan</button>
-        <button onclick="ctrl({led:'magenta'})">Magenta</button>
-        <button onclick="ctrl({led:'white'})">White</button>
-        <button onclick="ctrl({led:'off'})">Off</button>
+    <!-- Right: Voice Pipeline & Sensor HAT I/O -->
+    <div>
+      <div class="section-head">
+        <span class="section-title">Voice Pipeline &amp; Sensor HAT</span>
+        <span class="section-meta" id="voice-audit-meta">Wakes 0 · Button 0/0</span>
       </div>
 
-      <div class="row" style="flex-wrap:wrap;">
-        <div style="width:92px; color:var(--muted);">Active Buzzer</div>
-        <button id="btn-mute" onclick="ctrl({toggle_mute:true})">Audio: ON</button>
-        <button onclick="ctrl({beep:'wake'})">Wake</button>
-        <button onclick="ctrl({beep:'rock'})">Rock</button>
-        <button onclick="ctrl({beep:'paper'})">Paper</button>
-        <button onclick="ctrl({beep:'scissor'})">Scissor</button>
-        <button onclick="ctrl({beep:'sentiment_pos'})">Pos</button>
-        <button onclick="ctrl({beep:'sentiment_neg'})">Neg</button>
+      <div class="voice-summary">
+        <div id="voice-text" class="voice-utterance">Say "Hey Coral"…</div>
+        <div id="voice-answer" class="voice-answer">READY</div>
       </div>
-      <div class="row" style="font-size:11px; color:var(--muted); margin-top:-2px;">
-        <span id="buzz-meta">MLT-9650 | ready</span>
+      <div id="voice-sub" class="pred-sub" style="margin-bottom:14px;">
+        Wake word → Silero VAD → SenseVoice INT8 (KO) → Gemma 3 270M
       </div>
 
-      <div class="row" style="margin-top:10px;">
-        <div style="width:92px; color:var(--muted);">PDM Mic L</div>
+      <div class="vu-row">
+        <span>Mic L</span>
         <div class="vu-track"><div id="vu-l" class="vu-fill"></div></div>
-        <div id="db-l" style="width:62px; text-align:right; font-family:monospace;">-80 dB</div>
+        <span id="db-l" style="text-align:right;">-80 dB</span>
       </div>
-      <div class="row">
-        <div style="width:92px; color:var(--muted);">PDM Mic R</div>
+      <div class="vu-row">
+        <span>Mic R</span>
         <div class="vu-track"><div id="vu-r" class="vu-fill"></div></div>
-        <div id="db-r" style="width:62px; text-align:right; font-family:monospace;">-80 dB</div>
+        <span id="db-r" style="text-align:right;">-80 dB</span>
       </div>
 
-      <div style="margin-top:10px; padding:10px; border-radius:8px; background:#0e1529; border:1px solid var(--border);">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px; flex-wrap:wrap;">
-          <strong style="font-size:12px;">Voice + Edge LLM: Hey Coral -> EPD -> SenseVoice(KO) -> Gemma-3-270M</strong>
-          <div style="display:flex; gap:6px;">
-            <span id="llm-badge" class="pill" style="padding:3px 8px; font-size:11px;">LLM: LOADING</span>
-            <span id="voice-phase" class="pill" style="padding:3px 9px; font-size:11px;">LOADING</span>
-          </div>
+      <div class="hat-row">
+        <span class="hat-label">RGB LED</span>
+        <div class="led-swatches" id="led-swatches">
+          <button class="subtle" id="led-auto" onclick="ctrl({led:'auto'})" style="padding:4px 10px; font-size:12px;">Auto</button>
+          <button class="led-dot-btn" data-c="red" style="background:#ea4335" title="Red" onclick="ctrl({led:'red'})"></button>
+          <button class="led-dot-btn" data-c="green" style="background:#34a853" title="Green" onclick="ctrl({led:'green'})"></button>
+          <button class="led-dot-btn" data-c="blue" style="background:#1a73e8" title="Blue" onclick="ctrl({led:'blue'})"></button>
+          <button class="led-dot-btn" data-c="yellow" style="background:#fbbc04" title="Yellow" onclick="ctrl({led:'yellow'})"></button>
+          <button class="led-dot-btn" data-c="cyan" style="background:#24c1e0" title="Cyan" onclick="ctrl({led:'cyan'})"></button>
+          <button class="led-dot-btn" data-c="magenta" style="background:#a142f4" title="Magenta" onclick="ctrl({led:'magenta'})"></button>
+          <button class="led-dot-btn" data-c="white" style="background:#f1f3f4; border-color:#dadce0" title="White" onclick="ctrl({led:'white'})"></button>
+          <button class="led-dot-btn" data-c="off" style="background:#202124" title="Off" onclick="ctrl({led:'off'})"></button>
         </div>
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <div>
-            <div id="voice-text" style="font-size:14px; font-weight:700; color:#f8fafc;">Say "Hey Coral" (기분 / 사칙연산 / 단어 세기)...</div>
-            <div id="voice-meta" style="font-size:11px; color:var(--muted); margin-top:2px;">긍정=초록 | 부정=빨강 | 중립=파랑 | 계산=노랑(N회 부저) | 카운트=보라(N회 부저)</div>
-            <div id="llm-prev" style="font-size:11px; color:#94a3b8; margin-top:2px;">이전 기억 문장: (없음)</div>
-          </div>
-          <span id="voice-sent" class="pill" style="font-size:12px; white-space:nowrap;">READY</span>
-        </div>
-        <div class="row" style="margin-bottom:0; font-size:11px; color:var(--muted); flex-wrap:wrap;">
-          <button onclick="ctrl({trigger_wake:true})" style="padding:5px 10px;">Test Wake</button>
-          <button onclick="ctrl({test_utterance:'2+3은 몇이야?'})" style="padding:5px 8px;">2+3</button>
-          <button onclick="ctrl({test_utterance:'6*2는 몇이야?'})" style="padding:5px 8px;">6x2</button>
-          <span>Wakes: <strong id="wake-cnt" style="color:#fff;">0</strong></span>
-          <span style="margin-left:auto;">Button (Short=NPU/CPU, Long=Mute): <strong id="btn-cnt" style="color:#fff;">0 / 0</strong></span>
-        </div>
+        <span id="led-state-txt" class="section-meta">OFF</span>
       </div>
+
+      <div class="hat-row">
+        <span class="hat-label">Buzzer</span>
+        <button id="btn-mute" class="subtle" onclick="ctrl({toggle_mute:true})">Audio ON</button>
+        <button class="subtle" onclick="ctrl({trigger_wake:true})">Wake Chime</button>
+        <button class="subtle" onclick="ctrl({beep:'rock'})">Rock</button>
+        <button class="subtle" onclick="ctrl({beep:'paper'})">Paper</button>
+        <button class="subtle" onclick="ctrl({beep:'scissor'})">Scissor</button>
+      </div>
+
+      <div id="hat-foot" class="foot-note">MLT-9650 ready · Short button = NPU/CPU · Long button = Mute</div>
     </div>
-  </div>
+  </section>
 </div>
 
 <script>
-const LED_HEX = {
-  off: '#1e293b', red: '#ef4444', green: '#22c55e', blue: '#3b82f6',
-  yellow: '#facc15', cyan: '#06b6d4', magenta: '#e879f9', white: '#f8fafc'
-};
+let chartMode = 'both';
+let llmInputMode = 'stream';
+let lastSeries = [];
+let hoverIdx = -1;
+let pollTimer = null;
+let currentInterval = 260;
+
+function setChartMode(mode) {
+  chartMode = mode;
+  document.getElementById('cm-both').className = mode === 'both' ? 'active' : '';
+  document.getElementById('cm-inf').className = mode === 'inf' ? 'active' : '';
+  document.getElementById('cm-tot').className = mode === 'tot' ? 'active' : '';
+  drawRangeChart(lastSeries);
+}
+
+function setLlmInputMode(mode) {
+  llmInputMode = mode;
+  document.getElementById('lm-stream').className = mode === 'stream' ? 'active' : '';
+  document.getElementById('lm-router').className = mode === 'router' ? 'active' : '';
+  const inp = document.getElementById('prompt-input');
+  inp.placeholder = mode === 'stream'
+    ? 'Ask Gemma 3 270M to watch live token generation…'
+    : 'Test Korean math, word-count, or sentiment router (+ LED/Buzzer)…';
+}
 
 async function ctrl(payload) {
-  await fetch('/api/control', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(payload)
-  });
+  try {
+    await fetch('/api/control', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+  } catch (e) {}
   poll();
+}
+
+function submitPrompt(ev) {
+  ev.preventDefault();
+  const inp = document.getElementById('prompt-input');
+  const text = (inp.value || '').trim();
+  if (!text) return;
+  inp.value = '';
+  if (llmInputMode === 'stream') {
+    ctrl({llm_prompt: text, max_tokens: 48});
+  } else {
+    ctrl({test_utterance: text});
+  }
+}
+
+function runQuick(mode, text) {
+  setLlmInputMode(mode);
+  if (mode === 'stream') {
+    ctrl({llm_prompt: text, max_tokens: 48});
+  } else {
+    ctrl({test_utterance: text});
+  }
 }
 
 function dbToPct(db) {
   return Math.max(0, Math.min(100, ((db + 75) / 75) * 100));
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/* High-DPI Canvas Time-Series Range Chart */
+const canvas = document.getElementById('range-chart');
+const chartWrap = document.getElementById('chart-wrap');
+const tooltip = document.getElementById('chart-tooltip');
+
+chartWrap.addEventListener('mousemove', (e) => {
+  if (!lastSeries.length) return;
+  const rect = canvas.getBoundingClientRect();
+  const padL = 42, padR = 14;
+  const x = e.clientX - rect.left;
+  const plotW = rect.width - padL - padR;
+  if (plotW <= 0) return;
+  const ratio = Math.max(0, Math.min(1, (x - padL) / plotW));
+  hoverIdx = Math.round(ratio * (lastSeries.length - 1));
+  drawRangeChart(lastSeries);
+  const pt = lastSeries[hoverIdx];
+  if (pt) {
+    const dt = new Date(pt.t * 1000);
+    const tsStr = dt.toTimeString().slice(0, 8);
+    tooltip.style.display = 'block';
+    tooltip.innerHTML =
+      `<div style="font-weight:600; color:#1a73e8; margin-bottom:2px;">${tsStr} · ${pt.backend.toUpperCase()} (${pt.model})</div>` +
+      `<div>Inf: <strong>${pt.inf_avg.toFixed(2)}</strong> ms <span style="color:#80868b;">(${pt.inf_min.toFixed(1)}–${pt.inf_max.toFixed(1)})</span></div>` +
+      `<div>Total: <strong>${pt.tot_avg.toFixed(2)}</strong> ms <span style="color:#80868b;">(${pt.tot_min.toFixed(1)}–${pt.tot_max.toFixed(1)})</span></div>` +
+      `<div>Loop: <strong>${pt.fps.toFixed(1)}</strong> fps · ${pt.n} frames</div>`;
+    const tipW = tooltip.offsetWidth || 170;
+    const left = Math.min(rect.width - tipW - 8, Math.max(8, x + 14));
+    tooltip.style.left = left + 'px';
+    tooltip.style.top = '10px';
+  }
+});
+
+chartWrap.addEventListener('mouseleave', () => {
+  hoverIdx = -1;
+  tooltip.style.display = 'none';
+  drawRangeChart(lastSeries);
+});
+
+function drawRangeChart(series) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+  const w = Math.round(rect.width * dpr);
+  const h = Math.round(rect.height * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W = rect.width;
+  const H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const padL = 42, padR = 14, padT = 10, padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  if (!series || series.length < 2) {
+    ctx.fillStyle = '#80868b';
+    ctx.font = '12px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText('Collecting live time-series samples…', padL, padT + plotH / 2);
+    ctx.restore();
+    return;
+  }
+
+  let maxVal = 36;
+  for (const p of series) {
+    if (chartMode === 'inf') {
+      maxVal = Math.max(maxVal, p.inf_max * 1.18);
+    } else {
+      maxVal = Math.max(maxVal, p.tot_max * 1.15);
+    }
+  }
+  if (chartMode === 'inf') {
+    const infPeak = Math.max(...series.map(p => p.inf_max));
+    maxVal = Math.max(10, infPeak < 20 ? Math.ceil(infPeak * 1.35 / 5) * 5 : Math.ceil(infPeak * 1.15 / 10) * 10);
+  } else {
+    maxVal = Math.ceil(maxVal / 10) * 10;
+  }
+
+  const xOf = (i) => padL + (i / (series.length - 1)) * plotW;
+  const yOf = (v) => padT + plotH - (Math.min(v, maxVal) / maxVal) * plotH;
+
+  // Subtle amber wash where CPU backend ran
+  for (let i = 0; i < series.length; i++) {
+    if (series[i].backend === 'cpu') {
+      const x0 = i === 0 ? xOf(0) : (xOf(i - 1) + xOf(i)) / 2;
+      const x1 = i === series.length - 1 ? xOf(i) : (xOf(i) + xOf(i + 1)) / 2;
+      ctx.fillStyle = 'rgba(227, 116, 0, 0.08)';
+      ctx.fillRect(x0, padT, Math.max(1, x1 - x0), plotH);
+    }
+  }
+
+  // Minimal horizontal gridlines (3 ticks)
+  ctx.strokeStyle = '#e8eaed';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#80868b';
+  ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  const ticks = 4;
+  for (let t = 0; t <= ticks; t++) {
+    const val = (maxVal / ticks) * t;
+    const y = yOf(val);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillText(val.toFixed(0) + 'ms', padL - 6, y);
+  }
+
+  // 33.3 ms real-time budget reference line
+  if (33.33 <= maxVal) {
+    const yb = yOf(33.33);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(217, 48, 37, 0.55)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(padL, yb);
+    ctx.lineTo(W - padR, yb);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Helper to paint min-max range ribbon + avg line
+  function paintRange(minKey, avgKey, maxKey, bandFill, lineStroke, lineW) {
+    ctx.beginPath();
+    for (let i = 0; i < series.length; i++) {
+      const x = xOf(i), y = yOf(series[i][maxKey]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    for (let i = series.length - 1; i >= 0; i--) {
+      ctx.lineTo(xOf(i), yOf(series[i][minKey]));
+    }
+    ctx.closePath();
+    ctx.fillStyle = bandFill;
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let i = 0; i < series.length; i++) {
+      const x = xOf(i), y = yOf(series[i][avgKey]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = lineStroke;
+    ctx.lineWidth = lineW;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+
+  if (chartMode === 'both' || chartMode === 'tot') {
+    paintRange('tot_min', 'tot_avg', 'tot_max', 'rgba(102, 157, 246, 0.16)', '#669df6', 1.7);
+  }
+  if (chartMode === 'both' || chartMode === 'inf') {
+    paintRange('inf_min', 'inf_avg', 'inf_max', 'rgba(26, 115, 232, 0.24)', '#1a73e8', 2.2);
+  }
+
+  // Live endpoint dot
+  const last = series[series.length - 1];
+  const lx = xOf(series.length - 1);
+  const ly = yOf(chartMode === 'tot' ? last.tot_avg : last.inf_avg);
+  ctx.beginPath();
+  ctx.arc(lx, ly, 4, 0, Math.PI * 2);
+  ctx.fillStyle = '#1a73e8';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(lx, ly, 7.5, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(26, 115, 232, 0.18)';
+  ctx.fill();
+
+  // Hover crosshair
+  if (hoverIdx >= 0 && hoverIdx < series.length) {
+    const hx = xOf(hoverIdx);
+    ctx.strokeStyle = 'rgba(26, 115, 232, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + plotH);
+    ctx.stroke();
+  }
+
+  // X-axis relative time labels
+  ctx.fillStyle = '#80868b';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  const spanSec = Math.max(1, last.t - series[0].t);
+  ctx.textAlign = 'left';
+  ctx.fillText(`-${spanSec}s`, padL, H - 15);
+  ctx.textAlign = 'center';
+  ctx.fillText(`-${Math.round(spanSec / 2)}s`, padL + plotW / 2, H - 15);
+  ctx.textAlign = 'right';
+  ctx.fillText('now', W - padR, H - 15);
+
+  ctx.restore();
+}
+
+window.addEventListener('resize', () => drawRangeChart(lastSeries));
+
+function reschedule(fast) {
+  const want = fast ? 90 : 260;
+  if (want !== currentInterval) {
+    currentInterval = want;
+    clearInterval(pollTimer);
+    pollTimer = setInterval(poll, currentInterval);
+  }
 }
 
 async function poll() {
@@ -261,145 +1244,169 @@ async function poll() {
     const r = await fetch('/api/status');
     const s = await r.json();
 
-    const be = s.backend;
-    const badgeBe = document.getElementById('badge-backend');
-    badgeBe.textContent = be === 'npu' ? 'Backend: TORQ NPU' : 'Backend: CORTEX-A55 CPU';
-    badgeBe.className = 'pill ' + be;
-    document.getElementById('btn-npu').className = be === 'npu' ? 'active' : '';
-    document.getElementById('btn-cpu').className = be === 'cpu' ? 'active' : '';
-
+    // Header status strip
+    const isNpu = s.backend === 'npu';
+    document.getElementById('lbl-backend').textContent = isNpu ? 'Torq NPU' : 'Cortex-A55 CPU';
+    document.getElementById('dot-backend').className = 'dot ' + (isNpu ? '' : 'amber');
+    document.getElementById('btn-npu').className = isNpu ? 'active' : '';
+    document.getElementById('btn-cpu').className = !isNpu ? 'active' : '';
     document.getElementById('btn-gesture').className = s.model === 'gesture' ? 'active' : '';
     document.getElementById('btn-mobilenet').className = s.model === 'mobilenet' ? 'active' : '';
 
     const pass = s.latency.within_budget;
-    const badgeBudget = document.getElementById('badge-budget');
-    badgeBudget.textContent = pass ? '33.3ms Budget: PASS' : '33.3ms Budget: EXCEEDED';
-    badgeBudget.className = 'pill ' + (pass ? 'pass' : 'fail');
+    document.getElementById('lbl-budget').textContent = pass ? '33.3 ms pass' : '33.3 ms over';
+    document.getElementById('dot-budget').className = 'dot ' + (pass ? 'green' : 'red');
+    document.getElementById('lbl-fps').textContent = `${s.loop_fps.toFixed(1)} fps`;
 
-    document.getElementById('badge-fps').textContent = 'Loop: ' + s.loop_fps.toFixed(1) + ' fps';
-    document.getElementById('cam-fps').textContent = 'CAM: ' + s.camera_fps.toFixed(1) + ' fps (OV5647 NV12)';
-
-    document.getElementById('model-name').textContent = s.model_spec.name;
+    // Camera & Prediction
+    document.getElementById('cam-fps').textContent = `CAM ${s.camera_fps.toFixed(1)} fps · NV12`;
+    document.getElementById('video-tag').textContent =
+      `${isNpu ? 'Torq NPU' : 'A55 CPU'} · ${s.latency.inference_ms.toFixed(2)} ms`;
     document.getElementById('pred-label').textContent = s.prediction.display_label;
     document.getElementById('pred-conf').textContent = (s.prediction.confidence * 100).toFixed(1) + '%';
-    const gState = s.prediction.detected ? 'DETECTED' : 'IDLE (LED OFF)';
     document.getElementById('gate-info').textContent =
-      `Presence Gate: ${gState} | skin=${((s.prediction.skin_ratio||0)*100).toFixed(1)}% | fg=${((s.prediction.fg_ratio||0)*100).toFixed(1)}% | valleys=${s.prediction.valleys||0} | solidity=${(s.prediction.solidity||0).toFixed(2)}`;
+      `${s.prediction.detected ? 'Detected' : 'Idle'} · skin ${((s.prediction.skin_ratio || 0) * 100).toFixed(1)}% · fg ${((s.prediction.fg_ratio || 0) * 100).toFixed(1)}% · valleys ${s.prediction.valleys || 0}`;
 
-    const probsDiv = document.getElementById('probs');
-    probsDiv.innerHTML = s.prediction.top_k.map(([k, v]) => `
+    document.getElementById('probs').innerHTML = (s.prediction.top_k || []).slice(0, 4).map(([k, v]) => `
       <div class="prob-row">
-        <div class="prob-label">${k}</div>
-        <div class="prob-track"><div class="prob-fill" style="width:${Math.max(0, Math.min(100, v*100)).toFixed(1)}%"></div></div>
-        <div style="width:46px; text-align:right; font-family:monospace;">${(v*100).toFixed(1)}%</div>
+        <div class="prob-name">${escHtml(k)}</div>
+        <div class="prob-track"><div class="prob-fill" style="width:${Math.max(0, Math.min(100, v * 100)).toFixed(1)}%"></div></div>
+        <div class="prob-val">${(v * 100).toFixed(1)}%</div>
       </div>`).join('');
 
+    // Performance headline metrics & Range chart
     const L = s.latency;
-    document.getElementById('total-ms').textContent = L.total_ms.toFixed(2) + ' ms';
-    document.getElementById('k-cap').textContent = L.capture_ms.toFixed(2) + ' ms';
-    document.getElementById('k-pre').textContent = L.preprocess_ms.toFixed(2) + ' ms';
-    document.getElementById('k-inf').textContent = L.inference_ms.toFixed(2) + ' ms';
-    document.getElementById('k-post').textContent = L.postprocess_ms.toFixed(2) + ' ms';
+    const activeBench = s.benchmarks && s.benchmarks[s.model];
+    document.getElementById('model-spec-meta').textContent =
+      isNpu ? s.model_spec.npu_vmfb : s.model_spec.cpu_vmfb;
+    document.getElementById('m-inf').textContent = L.inference_ms.toFixed(2);
+    document.getElementById('m-tot').textContent = L.total_ms.toFixed(1);
+    document.getElementById('m-fps').textContent = s.loop_fps.toFixed(1);
+    document.getElementById('m-speedup').textContent = activeBench ? activeBench.speedup.toFixed(1) : '--';
 
-    const scaleMax = Math.max(40.0, L.total_ms * 1.12);
+    lastSeries = s.timeseries || [];
+    drawRangeChart(lastSeries);
+
+    const scaleMax = Math.max(36.0, L.total_ms * 1.1);
     document.getElementById('seg-cap').style.width = (L.capture_ms / scaleMax * 100) + '%';
     document.getElementById('seg-pre').style.width = (L.preprocess_ms / scaleMax * 100) + '%';
     const segInf = document.getElementById('seg-inf');
     segInf.style.width = (L.inference_ms / scaleMax * 100) + '%';
-    segInf.className = 'seg inf' + (pass ? '' : ' slow');
+    segInf.className = 'stage-seg stage-inf' + (pass ? '' : ' slow');
     document.getElementById('seg-post').style.width = (L.postprocess_ms / scaleMax * 100) + '%';
-    document.getElementById('budget-line').style.left = (33.33 / scaleMax * 100) + '%';
+    document.getElementById('k-cap').textContent = L.capture_ms.toFixed(1) + 'ms';
+    document.getElementById('k-pre').textContent = L.preprocess_ms.toFixed(1) + 'ms';
+    document.getElementById('k-inf').textContent = L.inference_ms.toFixed(2) + 'ms';
+    document.getElementById('k-post').textContent = L.postprocess_ms.toFixed(2) + 'ms';
 
-    const benchBody = document.getElementById('bench-body');
-    benchBody.innerHTML = Object.entries(s.benchmarks).map(([k, b]) => `
-      <tr style="${k === s.model ? 'background:#1a2442;' : ''}">
-        <td><strong>${b.spec.name}</strong></td>
-        <td style="color:#86efac; font-weight:700;">${b.npu_infer_ms.toFixed(2)} ms</td>
-        <td style="color:#fde68a;">${b.cpu_infer_ms.toFixed(2)} ms</td>
-        <td style="color:#38bdf8; font-weight:700;">${b.speedup.toFixed(1)}x</td>
-        <td>${b.npu_total_ms <= 33.33 ? '<span style="color:#22c55e;">PASS</span>' : '<span style="color:#ef4444;">OVER</span>'}</td>
+    document.getElementById('bench-body').innerHTML = Object.entries(s.benchmarks || {}).map(([k, b]) => `
+      <tr class="${k === s.model ? 'active-row' : ''}">
+        <td>${escHtml(b.spec.name)}</td>
+        <td class="num-blue">${b.npu_infer_ms.toFixed(2)} ms</td>
+        <td class="num-muted">${b.cpu_infer_ms.toFixed(2)} ms</td>
+        <td class="num-blue">${b.speedup.toFixed(1)}x</td>
+        <td>${b.npu_total_ms <= 33.33 ? '<span class="tag-pass">PASS</span>' : '<span class="tag-over">OVER</span>'}</td>
       </tr>`).join('');
 
-    document.getElementById('pipeline-flow').textContent =
-      `${s.model_spec.source_tflite} -> TOSA MLIR -> Torq Compiler -> ${s.backend === 'npu' ? s.model_spec.npu_vmfb : s.model_spec.cpu_vmfb} | In: ${s.model_spec.input_spec} | Out: ${s.model_spec.output_spec}`;
+    // Live Gemma 3 270M Token Generation
+    const llm = s.hat.llm || {};
+    const st = llm.stream || {};
+    const generating = !!llm.generating;
+    reschedule(generating);
 
-    const led = s.hat.led;
-    const orb = document.getElementById('led-orb');
-    const hex = LED_HEX[led.color] || '#1e293b';
-    orb.style.background = hex;
-    orb.style.boxShadow = led.color === 'off' ? 'none' : `0 0 14px ${hex}`;
-    document.getElementById('led-text').textContent = led.color.toUpperCase() + (led.manual_locked ? ' (MANUAL)' : ' (AUTO)');
-    document.getElementById('led-bits').textContent = `R=${led.r} G=${led.g} B=${led.b} | Board NPU LED=${led.npu_led}`;
+    const pulse = document.getElementById('llm-pulse');
+    pulse.className = 'pulse-dot ' + (generating ? 'live' : (llm.ready ? 'ready' : ''));
+    document.getElementById('llm-status-txt').textContent =
+      generating ? `Streaming (${st.mode || 'llm'})` : (llm.ready ? 'Gemma 3 270M Ready' : 'Loading…');
+    document.getElementById('llm-tok-cnt').textContent = st.token_count || 0;
+    document.getElementById('llm-tok-s').textContent = st.tok_s ? `${st.tok_s.toFixed(1)} tok/s` : '-- tok/s';
+    document.getElementById('llm-ttft').textContent = st.ttft_ms ? `${Math.round(st.ttft_ms)} ms` : '-- ms';
+    document.getElementById('llm-elapsed').textContent =
+      st.elapsed_ms ? `${(st.elapsed_ms / 1000).toFixed(2)} s · ${st.ts || ''}` : '';
 
-    const buzz = s.hat.buzzer;
-    const btnMute = document.getElementById('btn-mute');
-    btnMute.textContent = buzz.muted ? 'Audio: MUTED' : (buzz.sounding ? 'Audio: BEEPING' : 'Audio: ON');
-    btnMute.className = buzz.muted ? 'danger' : 'active';
-    const evts = (buzz.recent_events || []).map(e => e.pattern).join(' -> ');
-    document.getElementById('buzz-meta').textContent = `MLT-9650 | beeps=${buzz.beep_count} | last=${buzz.last_pattern}${evts ? ' | log: ' + evts : ''}`;
+    if (st.prompt) {
+      document.getElementById('llm-prompt-echo').textContent = `Prompt · ${st.prompt}`;
+    }
 
+    const outEl = document.getElementById('llm-output');
+    if (st.text || generating) {
+      outEl.className = 'llm-output';
+      outEl.innerHTML = escHtml(st.text || '') + (generating ? '<span class="caret"></span>' : '');
+    } else {
+      outEl.className = 'llm-output placeholder';
+      outEl.textContent = 'Waiting for voice utterance or prompt…';
+    }
+
+    const tokens = st.tokens || [];
+    document.getElementById('token-tape').innerHTML = tokens.slice(-28).map(tok =>
+      `<span class="tok-chip">${escHtml(tok.replace(/\n/g, '↵').replace(/ /g, '·'))}</span>`
+    ).join('');
+
+    document.getElementById('btn-send').disabled = generating || !llm.ready;
+
+    // Voice & Sensor HAT
     const v = s.hat.voice || {};
+    const ph = v.phase || 'LOADING';
+    document.getElementById('lbl-voice').textContent =
+      ph === 'IDLE_KWS' ? 'Hey Coral Ready' : ph.replace(/_/g, ' ');
+    document.getElementById('dot-voice').className =
+      'dot ' + (ph === 'LISTENING_EPD' || ph === 'TRANSCRIBING' ? '' : (ph === 'IDLE_KWS' ? 'green' : 'amber'));
+
+    if (v.last_text) {
+      document.getElementById('voice-text').textContent = v.last_text;
+      document.getElementById('voice-sub').textContent =
+        `${v.last_intent || '-'} · STT ${v.last_infer_ms || 0}ms · LLM ${v.last_llm_ms || 0}ms · ${v.last_reason || ''}`;
+    }
+
+    const va = document.getElementById('voice-answer');
+    const intent = v.last_intent || 'none';
+    const sent = v.last_sentiment || 'none';
+    if (intent === 'calc' || intent === 'count') {
+      va.textContent = `${v.last_answer_text} (${v.last_beep_count}x)`;
+      va.style.color = '#1a73e8';
+    } else if (sent === 'positive') {
+      va.textContent = 'POSITIVE';
+      va.style.color = '#1e8e3e';
+    } else if (sent === 'negative') {
+      va.textContent = 'NEGATIVE';
+      va.style.color = '#d93025';
+    } else if (sent === 'neutral') {
+      va.textContent = 'NEUTRAL';
+      va.style.color = '#1a73e8';
+    } else {
+      va.textContent = ph === 'IDLE_KWS' ? 'LISTENING' : ph;
+      va.style.color = '#5f6368';
+    }
+
     document.getElementById('vu-l').style.width = dbToPct(v.left_dbfs ?? -80) + '%';
     document.getElementById('vu-r').style.width = dbToPct(v.right_dbfs ?? -80) + '%';
     document.getElementById('db-l').textContent = (v.left_dbfs ?? -80).toFixed(1) + ' dB';
     document.getElementById('db-r').textContent = (v.right_dbfs ?? -80).toFixed(1) + ' dB';
-    document.getElementById('wake-cnt').textContent = v.wake_count ?? 0;
 
-    const vp = document.getElementById('voice-phase');
-    const ph = v.phase || 'LOADING';
-    vp.textContent = ph === 'LISTENING_EPD' ? (v.speech_detected ? 'SPEECH ACTIVE (EPD)' : 'LISTENING (EPD)') : ph;
-    vp.className = 'pill ' + (ph === 'LISTENING_EPD' ? 'npu' : (ph === 'TRANSCRIBING' ? 'cpu' : ''));
+    const btn = s.hat.button || {};
+    document.getElementById('voice-audit-meta').textContent =
+      `Wakes ${v.wake_count ?? 0} · Button ${btn.short_presses ?? 0}/${btn.long_presses ?? 0}`;
 
-    const llm = s.hat.llm || {};
-    const lb = document.getElementById('llm-badge');
-    const llmShort = (llm.model || 'Gemma-3-270M').replace('.gguf', '');
-    lb.textContent = llm.ready ? `${llmShort}: READY` : `${llmShort}: LOADING`;
-    lb.className = 'pill ' + (llm.ready ? 'npu' : 'cpu');
-    const ana = v.analytics || {};
-    const ic = ana.intents || {};
-    document.getElementById('llm-prev').textContent =
-      `이전 기억: ${llm.last_statement || '(없음)'} | 30초 감사: EPD ${ana.epd_ok||0}건 (계산 ${ic.calc||0} / 카운트 ${ic.count||0} / 감성 ${ic.sentiment||0}) · STT ${ana.avg_stt_ms||0}ms · LLM ${ana.avg_llm_ms||0}ms`;
+    // LED Swatches
+    const led = s.hat.led || {};
+    document.getElementById('led-state-txt').textContent =
+      `${(led.color || 'off').toUpperCase()}${led.manual_locked ? ' (manual)' : ''}`;
+    document.getElementById('led-auto').className = led.manual_locked ? 'subtle' : 'active';
+    document.querySelectorAll('.led-dot-btn').forEach(el => {
+      el.classList.toggle('selected', el.dataset.c === led.color);
+    });
 
-    if (v.last_text) {
-      document.getElementById('voice-text').textContent = v.last_text;
-      document.getElementById('voice-meta').textContent =
-        `intent=${v.last_intent || '-'} | STT ${v.last_infer_ms || 0}ms + LLM ${v.last_llm_ms || 0}ms | ${v.last_reason || ''}`;
-    }
-    const vs = document.getElementById('voice-sent');
-    const intent = v.last_intent || 'none';
-    const sent = v.last_sentiment || 'none';
-    vs.style.borderColor = '';
-    vs.style.color = '';
-    if (intent === 'calc') {
-      vs.textContent = `${v.last_answer_text} (Beep ${v.last_beep_count}x)`;
-      vs.className = 'pill cpu';
-    } else if (intent === 'count') {
-      vs.textContent = `${v.last_answer_text} (Beep ${v.last_beep_count}x)`;
-      vs.className = 'pill';
-      vs.style.borderColor = '#d946ef';
-      vs.style.color = '#f0abfc';
-    } else if (sent === 'positive') {
-      vs.textContent = 'POSITIVE (GREEN)';
-      vs.className = 'pill pass';
-    } else if (sent === 'negative') {
-      vs.textContent = 'NEGATIVE (RED)';
-      vs.className = 'pill fail';
-    } else if (sent === 'neutral') {
-      vs.textContent = 'NEUTRAL (BLUE)';
-      vs.className = 'pill';
-      vs.style.borderColor = '#3b82f6';
-      vs.style.color = '#93c5fd';
-    } else {
-      vs.textContent = 'READY';
-      vs.className = 'pill';
-    }
-
-    const btn = s.hat.button;
-    document.getElementById('btn-cnt').textContent = `${btn.short_presses} short / ${btn.long_presses} long`;
+    // Buzzer
+    const buzz = s.hat.buzzer || {};
+    const bm = document.getElementById('btn-mute');
+    bm.textContent = buzz.muted ? 'Muted' : (buzz.sounding ? 'Beeping' : 'Audio ON');
+    bm.className = buzz.muted ? 'danger-soft' : 'active';
+    document.getElementById('hat-foot').textContent =
+      `MLT-9650 · ${buzz.beep_count || 0} beeps · last ${buzz.last_pattern || 'none'} · Board NPU LED ${led.npu_led ? 'ON' : 'OFF'}`;
   } catch (e) {}
 }
 
-setInterval(poll, 250);
+pollTimer = setInterval(poll, currentInterval);
 poll();
 </script>
 </body>
@@ -408,7 +1415,7 @@ poll();
 
 
 class DashboardServer:
-    """Embedded HTTP server serving the live dashboard, MJPEG stream, and JSON control API."""
+    """Embedded HTTP server serving the live dashboard, assets, MJPEG stream, and JSON API."""
 
     def __init__(
         self,
@@ -417,12 +1424,22 @@ class DashboardServer:
         get_status_fn: Callable[[], dict],
         get_jpeg_fn: Callable[[], Optional[bytes]],
         control_fn: Callable[[dict], dict],
+        assets_dir: str = "/home/root/coral_demo/assets",
     ) -> None:
         self._host = host
         self._port = port
         self._get_status = get_status_fn
         self._get_jpeg = get_jpeg_fn
         self._control = control_fn
+        self._assets_dir = assets_dir
+        self._logo_bytes: Optional[bytes] = None
+        logo_path = os.path.join(assets_dir, "coralboard.png")
+        if os.path.isfile(logo_path):
+            try:
+                with open(logo_path, "rb") as f:
+                    self._logo_bytes = f.read()
+            except OSError:
+                self._logo_bytes = None
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -438,9 +1455,21 @@ class DashboardServer:
                     body = DASHBOARD_HTML.encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                elif self.path.startswith("/assets/coralboard.png"):
+                    data = parent._logo_bytes
+                    if data is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif self.path == "/api/status":
                     body = json.dumps(parent._get_status()).encode("utf-8")
                     self.send_response(HTTPStatus.OK)

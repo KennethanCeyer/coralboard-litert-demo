@@ -16,6 +16,7 @@ Satisfies DevFest Incheon 2026 architecture:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import os
 import signal
 import sys
@@ -67,6 +68,15 @@ class CoralboardDemoApp:
         self._cand_streak = 0
         self._last_budget_over = False
 
+        # Rolling 1-second time-series buckets (last 90s) for range chart telemetry
+        self._ts_buckets: deque = deque(maxlen=90)
+        self._ts_cur_sec: int = 0
+        self._ts_cur_inf: list[float] = []
+        self._ts_cur_tot: list[float] = []
+        self._ts_cur_fps: float = 0.0
+        self._ts_cur_backend: str = "npu"
+        self._ts_cur_model: str = "gesture"
+
         print("[INIT] Loading Torq NPU & Cortex-A55 CPU compiled LiteRT models...", flush=True)
         self.engine = TorqVisionEngine(models_dir=models_dir, labels_path=labels_path)
 
@@ -102,6 +112,10 @@ class CoralboardDemoApp:
         self.camera = OV5647Camera(device="/dev/video0", width=640, height=480, fps=60)
         self.camera.start()
 
+        assets_dir = "/home/root/coral_demo/assets"
+        if not os.path.isdir(assets_dir):
+            assets_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets"))
+
         print(f"[INIT] Starting Live Debug Info Dashboard on http://0.0.0.0:{port} ...", flush=True)
         self.dashboard = DashboardServer(
             host="0.0.0.0",
@@ -109,6 +123,7 @@ class CoralboardDemoApp:
             get_status_fn=self.get_status,
             get_jpeg_fn=self.render_annotated_jpeg,
             control_fn=self.handle_control,
+            assets_dir=assets_dir,
         )
         self.dashboard.start()
 
@@ -204,32 +219,73 @@ class CoralboardDemoApp:
         bgr = self.camera.nv12_to_bgr(nv12)
         if res is not None:
             x1, y1, x2, y2 = res.roi_box
-            box_color = (80, 220, 80) if res.within_budget else (60, 60, 240)
+            # Google Blue (#1A73E8 -> BGR 232,115,26) when within 33.3ms budget, Google Red when exceeded
+            box_color = (232, 115, 26) if res.within_budget else (37, 48, 217)
             cv2.rectangle(bgr, (x1, y1), (x2, y2), box_color, 2)
 
-            # Top HUD strip
-            overlay = bgr.copy()
-            cv2.rectangle(overlay, (0, 0), (bgr.shape[1], 56), (15, 22, 40), -1)
-            cv2.addWeighted(overlay, 0.72, bgr, 0.28, 0, bgr)
-
+            # Minimal bottom-left pill caption directly on frame
             be_tag = "TORQ NPU" if res.backend == "npu" else "A55 CPU"
-            title = f"{res.display_label}  [{be_tag}]"
-            geo_tag = f" | V={res.valleys} S={res.solidity:.2f}" if res.model_key == "gesture" and res.detected else ""
-            stats = (
-                f"Total {res.total_ms:.1f}ms / {BUDGET_MS:.1f}ms | "
-                f"Inf {res.inference_ms:.2f}ms | Pre {res.preprocess_ms:.1f}ms{geo_tag}"
+            caption = f"{res.display_label}  ·  {be_tag}  {res.inference_ms:.1f}ms"
+            (tw, th), _ = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+            overlay = bgr.copy()
+            cv2.rectangle(overlay, (10, bgr.shape[0] - 36), (26 + tw, bgr.shape[0] - 10), (24, 28, 36), -1)
+            cv2.addWeighted(overlay, 0.72, bgr, 0.28, 0, bgr)
+            cv2.putText(
+                bgr,
+                caption,
+                (18, bgr.shape[0] - 18),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
             )
-            cv2.putText(bgr, title, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(bgr, stats, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.50, box_color, 1, cv2.LINE_AA)
 
         ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         return enc.tobytes() if ok else None
+
+    def _record_timeseries(self, res: InferenceResult, loop_fps: float) -> None:
+        sec = int(time.time())
+        if self._ts_cur_sec == 0:
+            self._ts_cur_sec = sec
+        if sec != self._ts_cur_sec and self._ts_cur_inf:
+            self._ts_buckets.append(self._make_ts_bucket(self._ts_cur_sec))
+            self._ts_cur_inf.clear()
+            self._ts_cur_tot.clear()
+            self._ts_cur_sec = sec
+        elif sec != self._ts_cur_sec:
+            self._ts_cur_sec = sec
+        self._ts_cur_inf.append(res.inference_ms)
+        self._ts_cur_tot.append(res.total_ms)
+        self._ts_cur_fps = loop_fps
+        self._ts_cur_backend = res.backend
+        self._ts_cur_model = res.model_key
+
+    def _make_ts_bucket(self, sec: int) -> dict:
+        inf = self._ts_cur_inf
+        tot = self._ts_cur_tot
+        return {
+            "t": sec,
+            "inf_min": round(min(inf), 2),
+            "inf_avg": round(sum(inf) / len(inf), 2),
+            "inf_max": round(max(inf), 2),
+            "tot_min": round(min(tot), 2),
+            "tot_avg": round(sum(tot) / len(tot), 2),
+            "tot_max": round(max(tot), 2),
+            "fps": round(self._ts_cur_fps, 1),
+            "backend": self._ts_cur_backend,
+            "model": self._ts_cur_model,
+            "n": len(inf),
+        }
 
     def get_status(self) -> dict:
         with self._frame_lock:
             res = self._latest_result
             cam_fps = self._camera_fps
             loop_fps = self._loop_fps
+            ts_series = list(self._ts_buckets)
+            if self._ts_cur_inf:
+                ts_series.append(self._make_ts_bucket(self._ts_cur_sec))
 
         model_key = self.engine.model_key
         backend = self.engine.backend
@@ -274,6 +330,7 @@ class CoralboardDemoApp:
             "loop_fps": round(loop_fps, 1),
             "prediction": pred,
             "latency": lat,
+            "timeseries": ts_series,
             "benchmarks": self.engine.get_benchmark_summary(),
             "hat": {
                 "led": self.led.get_state(),
@@ -314,6 +371,9 @@ class CoralboardDemoApp:
             self.voice.trigger_wake("dashboard")
         if payload.get("test_utterance"):
             self.voice.simulate_text(str(payload["test_utterance"]))
+        if payload.get("llm_prompt"):
+            max_tok = int(payload.get("max_tokens", 48))
+            self.llm.generate_stream_async(str(payload["llm_prompt"]), max_tokens=max_tok)
         if payload.get("beep_count") is not None:
             n = int(payload["beep_count"])
             self.buzzer.play_count(n, on_pulse=lambda on: self.led.set_color("yellow" if on else "off", force=True))
@@ -328,8 +388,8 @@ class CoralboardDemoApp:
         loop_times: list[float] = []
 
         while not self._stop.is_set():
-            # Yield CPU cores briefly while SenseVoice + Qwen2.5-0.5B Edge LLM process a spoken query (~2-4s)
-            if self.voice.is_transcribing():
+            # Yield CPU cores briefly while SenseVoice or Gemma 3 270M streams tokens
+            if self.voice.is_transcribing() or self.llm.is_generating():
                 time.sleep(0.08)
                 continue
             nv12, seq, cap_ms, cam_fps = self.camera.get_latest(wait_timeout=0.1)
@@ -353,6 +413,7 @@ class CoralboardDemoApp:
                 self._latest_result = res
                 self._camera_fps = cam_fps
                 self._loop_fps = loop_fps
+                self._record_timeseries(res, loop_fps)
 
             if (now - last_print) >= 2.0:
                 last_print = now

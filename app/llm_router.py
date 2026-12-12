@@ -348,11 +348,27 @@ class EdgeLLMRouter:
         self._base_url = f"http://127.0.0.1:{port}"
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+        self._call_lock = threading.Lock()
         self._ready = False
         self._model_name = os.path.basename(model_path)
         self._last_statement = ""
         self._last_llm_ms = 0.0
         self._last_raw_json = ""
+
+        # Live token streaming telemetry for dashboard
+        self._generating = False
+        self._stream_seq = 0
+        self._stream_mode = "idle"  # idle | sentiment | math | playground
+        self._stream_prompt = ""
+        self._stream_text = ""
+        self._stream_tokens: list[str] = []
+        self._stream_token_count = 0
+        self._stream_ttft_ms = 0.0
+        self._stream_tok_s = 0.0
+        self._stream_elapsed_ms = 0.0
+        self._stream_done = True
+        self._stream_ts = ""
+        self._stream_history: list[dict] = []
 
         self._thread = threading.Thread(target=self._bootstrap, name="edge-llm-boot", daemon=True)
         self._thread.start()
@@ -363,6 +379,10 @@ class EdgeLLMRouter:
                 return r.status == 200
         except Exception:
             return False
+
+    def is_generating(self) -> bool:
+        with self._lock:
+            return self._generating
 
     def _bootstrap(self) -> None:
         # Reuse existing llama-server if already listening on 8091, otherwise launch it
@@ -413,6 +433,7 @@ class EdgeLLMRouter:
                 grammar=SENT_GRAMMAR,
                 max_tokens=4,
                 timeout=25.0,
+                track_stream=False,
             )
             dt = (time.perf_counter() - t0) * 1000.0
             with self._lock:
@@ -429,14 +450,18 @@ class EdgeLLMRouter:
         grammar: str = "",
         max_tokens: int = 8,
         timeout: float = 12.0,
+        stream_mode: str = "sentiment",
+        display_prompt: str = "",
+        track_stream: bool = True,
     ) -> Tuple[str, float]:
         payload = {
             "messages": [
                 {"role": "user", "content": user_content},
             ],
             "max_tokens": max_tokens,
-            "temperature": 0.0,
+            "temperature": 0.0 if grammar else 0.3,
             "cache_prompt": True,
+            "stream": bool(track_stream),
         }
         if grammar:
             payload["grammar"] = grammar
@@ -446,12 +471,128 @@ class EdgeLLMRouter:
             data=body,
             headers={"Content-Type": "application/json"},
         )
-        t0 = time.perf_counter()
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            resp = json.loads(r.read())
-        dt = (time.perf_counter() - t0) * 1000.0
-        content = (resp["choices"][0]["message"]["content"] or "").strip()
-        return content, dt
+
+        with self._call_lock:
+            t0 = time.perf_counter()
+            if not track_stream:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    resp = json.loads(r.read())
+                dt = (time.perf_counter() - t0) * 1000.0
+                content = (resp["choices"][0]["message"]["content"] or "").strip()
+                return content, dt
+
+            shown_prompt = (display_prompt or user_content).strip()
+            with self._lock:
+                self._generating = True
+                self._stream_seq += 1
+                self._stream_mode = stream_mode
+                self._stream_prompt = shown_prompt
+                self._stream_text = ""
+                self._stream_tokens = []
+                self._stream_token_count = 0
+                self._stream_ttft_ms = 0.0
+                self._stream_tok_s = 0.0
+                self._stream_elapsed_ms = 0.0
+                self._stream_done = False
+                self._stream_ts = time.strftime("%H:%M:%S")
+
+            chunks: list[str] = []
+            first_tok_t: Optional[float] = None
+            tok_count = 0
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    for raw_line in r:
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            evt = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = evt.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if piece:
+                            now = time.perf_counter()
+                            if first_tok_t is None:
+                                first_tok_t = now
+                            chunks.append(piece)
+                            tok_count += 1
+                            elapsed_ms = (now - t0) * 1000.0
+                            ttft_ms = (first_tok_t - t0) * 1000.0
+                            gen_s = max(now - first_tok_t, 1e-3)
+                            tok_s = (tok_count / gen_s) if tok_count > 1 else (1000.0 / max(elapsed_ms, 1.0))
+                            with self._lock:
+                                self._stream_text = "".join(chunks)
+                                self._stream_tokens = list(chunks[-64:])
+                                self._stream_token_count = tok_count
+                                self._stream_ttft_ms = round(ttft_ms, 1)
+                                self._stream_tok_s = round(tok_s, 2)
+                                self._stream_elapsed_ms = round(elapsed_ms, 1)
+            finally:
+                dt = (time.perf_counter() - t0) * 1000.0
+                final_text = "".join(chunks).strip()
+                with self._lock:
+                    self._generating = False
+                    self._stream_done = True
+                    self._stream_elapsed_ms = round(dt, 1)
+                    if final_text:
+                        self._stream_text = final_text
+                    if tok_count > 0 and first_tok_t is not None:
+                        gen_s = max(time.perf_counter() - first_tok_t, 1e-3)
+                        if tok_count > 1:
+                            self._stream_tok_s = round(tok_count / gen_s, 2)
+                    self._last_llm_ms = round(dt, 0)
+                    if final_text:
+                        self._stream_history.insert(
+                            0,
+                            {
+                                "mode": stream_mode,
+                                "prompt": shown_prompt[:120],
+                                "text": final_text[:280],
+                                "tokens": tok_count,
+                                "ttft_ms": self._stream_ttft_ms,
+                                "tok_s": self._stream_tok_s,
+                                "elapsed_ms": round(dt, 1),
+                                "ts": self._stream_ts,
+                            },
+                        )
+                        self._stream_history = self._stream_history[:6]
+            return final_text, dt
+
+    def generate_stream_async(self, prompt: str, max_tokens: int = 48) -> bool:
+        """Launch a live multi-token streaming generation for the dashboard playground."""
+        clean = (prompt or "").strip()
+        if not clean:
+            return False
+        with self._lock:
+            if not self._ready or self._generating:
+                return False
+
+        def _worker() -> None:
+            try:
+                self._call_llm(
+                    clean,
+                    grammar="",
+                    max_tokens=max(8, min(int(max_tokens), 96)),
+                    timeout=35.0,
+                    stream_mode="playground",
+                    display_prompt=clean,
+                    track_stream=True,
+                )
+            except Exception as e:
+                with self._lock:
+                    self._generating = False
+                    self._stream_done = True
+                    self._stream_text = f"(Error: {e})"
+
+        threading.Thread(target=_worker, name="llm-playground-stream", daemon=True).start()
+        return True
 
     def analyze(self, text: str, emotion_tag: str) -> dict:
         """Routes utterance via deterministic fast-path + Gemma 3 270M GBNF inference.
@@ -483,6 +624,9 @@ class EdgeLLMRouter:
                     grammar=MATH_GRAMMAR,
                     max_tokens=10,
                     timeout=10.0,
+                    stream_mode="math",
+                    display_prompt=curr,
+                    track_stream=True,
                 )
                 val_llm = safe_eval_math(raw_llm)
                 if val_llm is not None:
@@ -546,6 +690,9 @@ class EdgeLLMRouter:
                     grammar=SENT_GRAMMAR,
                     max_tokens=4,
                     timeout=10.0,
+                    stream_mode="sentiment",
+                    display_prompt=curr,
+                    track_stream=True,
                 )
                 v = raw_llm.strip().lower()
                 if v in ("positive", "negative", "neutral"):
@@ -598,6 +745,21 @@ class EdgeLLMRouter:
                 "last_statement": self._last_statement,
                 "last_llm_ms": self._last_llm_ms,
                 "last_raw_json": self._last_raw_json,
+                "generating": self._generating,
+                "stream": {
+                    "seq": self._stream_seq,
+                    "mode": self._stream_mode,
+                    "prompt": self._stream_prompt,
+                    "text": self._stream_text,
+                    "tokens": list(self._stream_tokens),
+                    "token_count": self._stream_token_count,
+                    "ttft_ms": self._stream_ttft_ms,
+                    "tok_s": self._stream_tok_s,
+                    "elapsed_ms": self._stream_elapsed_ms,
+                    "done": self._stream_done,
+                    "ts": self._stream_ts,
+                },
+                "history": list(self._stream_history),
             }
 
     def close(self) -> None:
